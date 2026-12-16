@@ -6,13 +6,25 @@ import curses
 import random
 import threading
 import time
+from dataclasses import dataclass
 from typing import Callable
 
+from zither.library import QUICK_MIXES, LibraryStore
 from zither.mpris import MprisService
 from zither.player import MpvController, PlaybackState
 from zither.search import Track, search_tracks
 
 _SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+
+@dataclass(frozen=True)
+class _HomeRow:
+    """Represents one row in the Home page list."""
+
+    kind: str  # "header", "mix", "track"
+    label: str
+    mix_query: str = ""
+    track: Track | None = None
 
 
 def format_time(seconds: float) -> str:
@@ -44,11 +56,14 @@ class ZitherApp:
         self,
         player: MpvController | None = None,
         search_fn: Callable[[str], list[Track]] = search_tracks,
+        library: LibraryStore | None = None,
     ) -> None:
         self.player = player or MpvController()
         self.search_fn = search_fn
+        self.library = library or LibraryStore()
         self.tracks: list[Track] = []
-        self.selected = 0
+        self.view = "home"  # "home" | "tracks"
+        self.selected = 1  # first selectable item on Home
         self.scroll = 0
         self.current_index: int | None = None
         self.current_track: Track | None = None
@@ -56,9 +71,9 @@ class ZitherApp:
         self.repeat = False
 
         self.query = ""
-        self.input_mode = True
+        self.input_mode = False
         self.searching = False
-        self.status_msg = "Press / to search YouTube Music"
+        self.status_msg = "Select a mix or press / to search YouTube Music"
         self.state = PlaybackState()
         self._was_playing = False
         self._tick = 0
@@ -69,6 +84,33 @@ class ZitherApp:
             on_prev=self.play_prev,
             on_stop=self.player.stop,
         )
+
+    def _home_rows(self) -> list[_HomeRow]:
+        rows: list[_HomeRow] = [_HomeRow(kind="header", label="Quick Mixes")]
+        for title, q in QUICK_MIXES:
+            rows.append(_HomeRow(kind="mix", label=title, mix_query=q))
+        if self.library.saved:
+            rows.append(_HomeRow(kind="header", label="Saved Tracks"))
+            for t in self.library.saved[:10]:
+                rows.append(_HomeRow(kind="track", label=t.title, track=t))
+        if self.library.history:
+            rows.append(_HomeRow(kind="header", label="Recently Played"))
+            for t in self.library.history[:10]:
+                rows.append(_HomeRow(kind="track", label=t.title, track=t))
+        return rows
+
+    def _move_home_selection(self, delta: int) -> None:
+        rows = self._home_rows()
+        if not rows:
+            return
+        idx = self.selected
+        for _ in range(len(rows)):
+            idx = max(0, min(len(rows) - 1, idx + delta))
+            if rows[idx].kind != "header":
+                self.selected = idx
+                return
+            if idx == 0 and delta < 0:
+                break
 
     def start_search(self, query: str) -> None:
         """Run yt-dlp search in a background thread."""
@@ -84,6 +126,7 @@ class ZitherApp:
                 results = self.search_fn(q)
                 with self._lock:
                     self.tracks = results
+                    self.view = "tracks"
                     self.selected = 0
                     self.scroll = 0
                     self.status_msg = f"{len(results)} tracks found" if results else "No results"
@@ -96,16 +139,19 @@ class ZitherApp:
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def play_index(self, idx: int) -> None:
-        """Start playing track at index."""
-        if not (0 <= idx < len(self.tracks)):
-            return
-        track = self.tracks[idx]
-        self.current_index = idx
+    def play_track(self, track: Track, index: int | None = None) -> None:
+        """Start playing a Track and record it in history."""
+        self.current_index = index
         self.current_track = track
         self._was_playing = False
         self.status_msg = f"Loading: {track.title}"
+        self.library.record_play(track)
         self.player.play_track(track)
+
+    def play_index(self, idx: int) -> None:
+        """Start playing track at index."""
+        if 0 <= idx < len(self.tracks):
+            self.play_track(self.tracks[idx], index=idx)
 
     def play_next(self) -> None:
         """Advance to next track (supports shuffle and repeat)."""
@@ -115,8 +161,7 @@ class ZitherApp:
             self.play_index(self.current_index)
             return
         if self.shuffle:
-            nxt = random.randrange(len(self.tracks))
-            self.play_index(nxt)
+            self.play_index(random.randrange(len(self.tracks)))
             return
         nxt = 0 if self.current_index is None else (self.current_index + 1) % len(self.tracks)
         self.play_index(nxt)
@@ -144,6 +189,80 @@ class ZitherApp:
         if title and w > len(title) + 4:
             win.addstr(y, x + 2, f" {title} ", curses.A_BOLD)
 
+    def _render_home(self, stdscr: curses.window, top: int, h: int, w: int) -> None:
+        self._draw_box(stdscr, top, 0, h, w, "Home  (H: Home · /: Search)")
+        rows = self._home_rows()
+        inner_h = max(1, h - 2)
+        inner_w = max(10, w - 4)
+
+        if self.selected >= len(rows):
+            self.selected = max(0, len(rows) - 1)
+        if self.selected < self.scroll:
+            self.scroll = self.selected
+        elif self.selected >= self.scroll + inner_h:
+            self.scroll = self.selected - inner_h + 1
+
+        for i in range(inner_h):
+            idx = self.scroll + i
+            if idx >= len(rows):
+                break
+            row = rows[idx]
+            is_sel = idx == self.selected
+            if row.kind == "header":
+                stdscr.addstr(top + 1 + i, 2, truncate(f"── {row.label}", inner_w), curses.A_BOLD | curses.A_DIM)
+            elif row.kind == "mix":
+                prefix = "▸ " if is_sel else "  "
+                line = f"{prefix}󰐊  {row.label}"
+                stdscr.addstr(top + 1 + i, 2, truncate(line, inner_w), curses.A_REVERSE if is_sel else curses.A_NORMAL)
+            elif row.track is not None:
+                t = row.track
+                star = "★ " if self.library.is_saved(t) else "  "
+                prefix = "▸ " if is_sel else "  "
+                dur_w = 7
+                art_w = min(22, max(10, inner_w // 4))
+                title_w = max(10, inner_w - dur_w - art_w - 8)
+                line = (
+                    f"{prefix}{star}{truncate(t.title, title_w):<{title_w}}  "
+                    f"{truncate(t.artist, art_w):<{art_w}}  "
+                    f"{t.duration_str:>{dur_w - 2}}"
+                )
+                stdscr.addstr(top + 1 + i, 2, truncate(line, inner_w), curses.A_REVERSE if is_sel else curses.A_NORMAL)
+
+    def _render_tracks(self, stdscr: curses.window, top: int, h: int, w: int) -> None:
+        self._draw_box(stdscr, top, 0, h, w, "Tracks  (H: Home · /: Search)")
+        inner_h = max(1, h - 2)
+        inner_w = max(10, w - 4)
+
+        if self.selected < self.scroll:
+            self.scroll = self.selected
+        elif self.selected >= self.scroll + inner_h:
+            self.scroll = self.selected - inner_h + 1
+
+        if not self.tracks:
+            hint = "Searching..." if self.searching else self.status_msg
+            stdscr.addstr(top + 1, 2, truncate(hint, inner_w), curses.A_DIM)
+            return
+
+        dur_w = 7
+        art_w = min(24, max(12, inner_w // 4))
+        title_w = max(10, inner_w - dur_w - art_w - 8)
+        for i in range(inner_h):
+            idx = self.scroll + i
+            if idx >= len(self.tracks):
+                break
+            t = self.tracks[idx]
+            is_sel = idx == self.selected
+            is_cur = idx == self.current_index
+            star = "★ " if self.library.is_saved(t) else "  "
+            prefix = "▶ " if is_cur else ("▸ " if is_sel else "  ")
+            line = (
+                f"{prefix}{star}{truncate(t.title, title_w):<{title_w}}  "
+                f"{truncate(t.artist, art_w):<{art_w}}  "
+                f"{t.duration_str:>{dur_w - 2}}"
+            )
+            row_attr = curses.A_REVERSE if is_sel else (curses.A_BOLD if is_cur else curses.A_NORMAL)
+            stdscr.addstr(top + 1 + i, 2, truncate(line, inner_w), row_attr)
+
     def render(self, stdscr: curses.window) -> None:
         """Render the full TUI frame."""
         stdscr.erase()
@@ -154,7 +273,6 @@ class ZitherApp:
             return
 
         with self._lock:
-            # 1. Header line
             spinner = _SPINNER[self._tick % len(_SPINNER)] if self.searching else "󰎈"
             left_hdr = f" {spinner}  Zither"
             flags = []
@@ -167,7 +285,6 @@ class ZitherApp:
             if right_hdr:
                 stdscr.addstr(0, max_x - len(right_hdr) - 1, right_hdr, curses.A_DIM)
 
-            # 2. Search box (y=1..3)
             self._draw_box(stdscr, 1, 0, 3, max_x, "Search" + (" (typing)" if self.input_mode else ""))
             prompt = f"   {self.query}"
             if self.input_mode:
@@ -177,42 +294,13 @@ class ZitherApp:
             attr = curses.A_NORMAL if self.input_mode else curses.A_DIM
             stdscr.addstr(2, 1, truncate(prompt, max_x - 3), attr)
 
-            # 3. Track list box (y=4 .. max_y-5)
             list_top = 4
             list_h = max_y - 8
-            self._draw_box(stdscr, list_top, 0, list_h, max_x, "Tracks")
-            inner_h = max(1, list_h - 2)
-            inner_w = max(10, max_x - 4)
-
-            if self.selected < self.scroll:
-                self.scroll = self.selected
-            elif self.selected >= self.scroll + inner_h:
-                self.scroll = self.selected - inner_h + 1
-
-            if not self.tracks:
-                hint = "Searching..." if self.searching else self.status_msg
-                stdscr.addstr(list_top + 1, 2, truncate(hint, inner_w), curses.A_DIM)
+            if self.view == "home":
+                self._render_home(stdscr, list_top, list_h, max_x)
             else:
-                dur_w = 7
-                art_w = min(24, max(12, inner_w // 4))
-                title_w = max(10, inner_w - dur_w - art_w - 6)
-                for i in range(inner_h):
-                    idx = self.scroll + i
-                    if idx >= len(self.tracks):
-                        break
-                    t = self.tracks[idx]
-                    is_sel = idx == self.selected
-                    is_cur = idx == self.current_index
-                    prefix = "▶ " if is_cur else ("▸ " if is_sel else "  ")
-                    line = (
-                        f"{prefix}{truncate(t.title, title_w):<{title_w}}  "
-                        f"{truncate(t.artist, art_w):<{art_w}}  "
-                        f"{t.duration_str:>{dur_w - 2}}"
-                    )
-                    row_attr = curses.A_REVERSE if is_sel else (curses.A_BOLD if is_cur else curses.A_NORMAL)
-                    stdscr.addstr(list_top + 1 + i, 2, truncate(line, inner_w), row_attr)
+                self._render_tracks(stdscr, list_top, list_h, max_x)
 
-            # 4. Now Playing box (bottom 4 rows)
             np_top = max_y - 4
             self._draw_box(stdscr, np_top, 0, 4, max_x, "Now Playing")
             if self.current_track:
@@ -231,7 +319,7 @@ class ZitherApp:
                 stdscr.addstr(np_top + 2, 2, truncate(prog_line, max_x - 4))
             else:
                 stdscr.addstr(np_top + 1, 2, truncate(self.status_msg, max_x - 4), curses.A_DIM)
-                keys = "/ search · Enter play · Space pause · n/p next/prev · ←/→ seek · +/- vol · q quit"
+                keys = "/ search · H home · b save · Enter play · Space pause · n/p next/prev · q quit"
                 stdscr.addstr(np_top + 2, 2, truncate(keys, max_x - 4), curses.A_DIM)
 
         stdscr.refresh()
@@ -243,7 +331,7 @@ class ZitherApp:
         if self.input_mode:
             if ch in (10, 13, curses.KEY_ENTER):
                 self.start_search(self.query)
-            elif ch == 27:  # Esc
+            elif ch == 27:
                 self.input_mode = False
             elif ch in (curses.KEY_BACKSPACE, 127, 8):
                 self.query = self.query[:-1]
@@ -255,12 +343,43 @@ class ZitherApp:
             return False
         if ch in (ord("/"), ord("s")):
             self.input_mode = True
-        elif ch in (curses.KEY_DOWN, ord("j")) and self.tracks:
-            self.selected = min(len(self.tracks) - 1, self.selected + 1)
-        elif ch in (curses.KEY_UP, ord("k")) and self.tracks:
-            self.selected = max(0, self.selected - 1)
-        elif ch in (10, 13, curses.KEY_ENTER) and self.tracks:
-            self.play_index(self.selected)
+        elif ch in (ord("h"), ord("H")):
+            self.view = "home"
+            self.selected = 1
+            self.scroll = 0
+        elif ch == ord("b"):
+            target = self.current_track
+            if self.view == "tracks" and 0 <= self.selected < len(self.tracks):
+                target = self.tracks[self.selected]
+            elif self.view == "home":
+                rows = self._home_rows()
+                if 0 <= self.selected < len(rows) and rows[self.selected].track is not None:
+                    target = rows[self.selected].track
+            if target is not None:
+                saved = self.library.toggle_saved(target)
+                self.status_msg = f"{'Saved' if saved else 'Removed'}: {target.title}"
+        elif ch in (curses.KEY_DOWN, ord("j")):
+            if self.view == "home":
+                self._move_home_selection(1)
+            elif self.tracks:
+                self.selected = min(len(self.tracks) - 1, self.selected + 1)
+        elif ch in (curses.KEY_UP, ord("k")):
+            if self.view == "home":
+                self._move_home_selection(-1)
+            elif self.tracks:
+                self.selected = max(0, self.selected - 1)
+        elif ch in (10, 13, curses.KEY_ENTER):
+            if self.view == "home":
+                rows = self._home_rows()
+                if 0 <= self.selected < len(rows):
+                    row = rows[self.selected]
+                    if row.kind == "mix":
+                        self.query = row.mix_query
+                        self.start_search(row.mix_query)
+                    elif row.track is not None:
+                        self.play_track(row.track)
+            elif self.tracks:
+                self.play_index(self.selected)
         elif ch == ord(" "):
             self.player.toggle_pause()
         elif ch == ord("n"):
