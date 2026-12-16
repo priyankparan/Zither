@@ -1,0 +1,12 @@
+# Minimal monochrome/dynamic theme inheriting Kitty's active palette
+THEME_FZF_ICON_COLOR_PRIMARY="$(printf '\033[1;37m')"
+THEME_FZF_ICON_COLOR_SECONDARY="$(printf '\033[90m')"
+THEME_FZF_ICON_COLOR_ACCENT="$(printf '\033[37m')"
+THEME_FZF_ICON_COLOR_ERROR="$(printf '\033[31m')"
+THEME_FZF_PREVIEW_TITLE="$(printf '\033[1;37m')"
+THEME_FZF_PREVIEW_KEY="$(printf '\033[37m')"
+THEME_FZF_PREVIEW_VALUE="$(printf '\033[90m')"
+THEME_FZF_PREVIEW_DIVIDER="$(printf '\033[90m')"
+THEME_PLAYER_START="$(printf '\033[37m')"
+THEME_BOLD="$(printf '\033[1m')"
+THEME_RESET="$(printf '\033[0m')"

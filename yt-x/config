@@ -1,0 +1,62 @@
+# yt-x configuration (YouTube Music audio-only + clean Kitty dynamic UI)
+
+CONFIG_AUTOLOADED_EXTENSIONS=""
+CONFIG_ENABLE_COLORS="true"
+CONFIG_LAUNCHER="fzf"
+
+# Kitty native image previews (album/track art)
+CONFIG_ENABLE_PREVIEW="true"
+CONFIG_ENABLE_PREVIEW_IMAGES="true"
+CONFIG_IMAGE_RENDERER="icat"
+CONFIG_CHAFA_ARGS=""
+CONFIG_ICAT_ARGS=""
+CONFIG_IMGCAT_ARGS=""
+CONFIG_VIU_ARGS=""
+
+# yt-dlp & mpv (audio-only YouTube Music playback; mpv-mpris handles Last.fm + Noctalia)
+CONFIG_YT_DLP_OPTS=""
+CONFIG_PLAYER="mpv"
+CONFIG_MPV_ARGS="--no-video --ytdl-format=bestaudio/best"
+CONFIG_VLC_ARGS=""
+CONFIG_TPLAY_ARGS=""
+CONFIG_PLAYER_MPV_ANDROID_ACTIVITY_NAME=""
+CONFIG_PLAYER_VLC_ANDROID_ACTIVITY_NAME=""
+CONFIG_DISOWN_PLAYER="false"
+
+CONFIG_PER_PAGE="25"
+CONFIG_BROWSER=""
+CONFIG_EDITOR="nvim"
+CONFIG_TERMINAL_EXEC=""
+CONFIG_NOTIFICATION_DURATION="4"
+CONFIG_DOWNLOAD_DIR="/home/velnyr/Music"
+CONFIG_DOWNLOADS_ENUMERATE="false"
+CONFIG_CHECK_FOR_UPDATES="false"
+CONFIG_NO_OF_RECENT="15"
+CONFIG_ENABLE_SEARCH_HISTORY="true"
+CONFIG_CACHE_RETENTION_DAYS="3"
+
+# Clean 1-line header (replaces huge ASCII banner) & minimal fzf UI inheriting Kitty colors
+CONFIG_FZF_HEADER="󰎈·YouTube·Music"
+CONFIG_FZF_OPTS="
+  --ansi
+  --border=rounded
+  --margin=1,2
+  --padding=0,1
+  --info=inline-right
+  --scheme=history
+  --prompt='   '
+  --marker='> '
+  --pointer='▸'
+  --scrollbar='▌'
+  --separator='─'
+  --layout=reverse
+  --cycle
+  --height=100%
+  --bind=ctrl-/:toggle-preview,ctrl-space:toggle-wrap+toggle-preview-wrap
+  +m
+  -i
+  --exact
+  --tabstop=1
+  --preview-window=border-rounded,left,38%,wrap-word
+  --wrap-sign=''
+  --wrap-word"
