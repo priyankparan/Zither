@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import subprocess
 from dataclasses import dataclass
@@ -21,7 +22,7 @@ class Track:
     @property
     def duration_str(self) -> str:
         """Return formatted MM:SS or H:MM:SS duration string."""
-        if not self.duration or self.duration <= 0:
+        if not isinstance(self.duration, (int, float)) or not math.isfinite(self.duration) or self.duration <= 0:
             return "--:--"
         mins, secs = divmod(int(self.duration), 60)
         hours, mins = divmod(mins, 60)
@@ -62,32 +63,43 @@ def search_tracks(query: str, limit: int = 25) -> list[Track]:
         "--dump-single-json",
         "--no-warnings",
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False)
+    except FileNotFoundError as exc:
+        raise RuntimeError("yt-dlp not found in PATH") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("yt-dlp search timed out") from exc
     if proc.returncode != 0 or not proc.stdout.strip():
         err = proc.stderr.strip().splitlines()[-1] if proc.stderr.strip() else "yt-dlp failed"
         raise RuntimeError(err)
 
-    data = json.loads(proc.stdout)
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("Invalid JSON response from yt-dlp") from exc
+    if not isinstance(data, dict):
+        return []
     entries = data.get("entries") or ([data] if data.get("id") else [])
     tracks: list[Track] = []
     for entry in entries:
-        if not entry or not entry.get("id"):
+        if not isinstance(entry, dict) or not entry.get("id"):
             continue
         vid = str(entry["id"])
         url = entry.get("url") or f"https://www.youtube.com/watch?v={vid}"
-        if not url.startswith(("http://", "https://")):
+        if not isinstance(url, str) or not url.startswith(("http://", "https://")):
             url = f"https://www.youtube.com/watch?v={vid}"
         raw_title = str(entry.get("title") or vid)
         channel = str(entry.get("channel") or entry.get("uploader") or "")
         artist, title = parse_artist_title(raw_title, channel)
         dur = entry.get("duration")
+        valid_dur = isinstance(dur, (int, float)) and not isinstance(dur, bool) and math.isfinite(dur)
         tracks.append(
             Track(
                 id=vid,
                 title=title,
                 artist=artist,
                 url=url,
-                duration=int(dur) if isinstance(dur, (int, float)) else None,
+                duration=int(dur) if valid_dur else None,
             )
         )
     return tracks
