@@ -61,6 +61,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         return;
     }
 
+    let footer_h = if area.height >= 11 { 1 } else { 0 };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -68,6 +69,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
             Constraint::Length(3),
             Constraint::Min(2),
             Constraint::Length(4),
+            Constraint::Length(footer_h),
         ])
         .split(area);
 
@@ -82,6 +84,9 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     }
 
     render_now_playing(frame, app, chunks[3]);
+    if footer_h > 0 {
+        render_footer(frame, app, chunks[4]);
+    }
 
     if app.show_help {
         render_help_modal(frame, app, area);
@@ -94,6 +99,153 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     } else if app.prompt_mode.is_some() {
         render_prompt_modal(frame, app, area);
     }
+}
+
+fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
+    if app.show_help {
+        return vec![("j/k", "scroll"), ("?", "close"), ("Esc", "close")];
+    }
+    if app.oauth_modal_open {
+        if !app.oauth_error.is_empty() {
+            return vec![
+                ("r", "retry"),
+                ("c", "credentials"),
+                ("Esc", "close"),
+            ];
+        }
+        if app.oauth_info.is_some() {
+            return vec![
+                ("b", "browser"),
+                ("Enter", "check"),
+                ("Esc", "cancel"),
+            ];
+        }
+        if app.oauth_authenticated {
+            return vec![
+                ("y", "sync"),
+                ("l", "re-auth"),
+                ("x", "disconnect"),
+                ("Esc", "close"),
+            ];
+        }
+        return vec![("Esc", "cancel")];
+    }
+    if app.history_modal_open {
+        return vec![
+            ("Enter", "run"),
+            ("↑/↓", "select"),
+            ("Ctrl+D", "delete"),
+            ("Esc", "close"),
+        ];
+    }
+    if app.add_picker_open {
+        return vec![("j/k", "move"), ("Enter", "add"), ("Esc", "cancel")];
+    }
+    if app.prompt_mode.is_some() {
+        return vec![("Enter", "confirm"), ("Ctrl+U", "clear"), ("Esc", "cancel")];
+    }
+    if app.input_mode {
+        return vec![
+            ("Enter", "search"),
+            ("↑/↓", "history"),
+            ("Ctrl+R", "query log"),
+            ("Ctrl+U", "clear"),
+            ("Esc", "cancel"),
+        ];
+    }
+    if app.volume_mode {
+        return vec![
+            ("←/→", "vol ±5%"),
+            ("0-9", "preset"),
+            ("m", "mute"),
+            ("Space", "play/pause"),
+            ("Esc", "done"),
+        ];
+    }
+
+    match app.view {
+        View::Home => vec![
+            ("?", "help"),
+            ("/", "search"),
+            ("Enter", "play"),
+            ("1-5", "mix"),
+            ("b", "save"),
+            ("e", "queue"),
+            ("R", "history"),
+            ("Q", "queue"),
+            ("P", "playlists"),
+            ("q", "quit"),
+        ],
+        View::Tracks => vec![
+            ("?", "help"),
+            ("/", "search"),
+            ("Enter", "play"),
+            ("e/E", "queue/next"),
+            ("b", "save"),
+            ("a", "add playlist"),
+            ("Q", "queue"),
+            ("P", "playlists"),
+            ("H", "home"),
+            ("q", "quit"),
+        ],
+        View::Queue => vec![
+            ("?", "help"),
+            ("/", "search"),
+            ("d", "delete"),
+            ("K/J", "reorder"),
+            ("C", "clear"),
+            ("Enter", "play"),
+            ("S", "save"),
+            ("t", "tracks"),
+            ("H", "home"),
+            ("q", "quit"),
+        ],
+        View::Playlists => vec![
+            ("?", "help"),
+            ("/", "search"),
+            ("d", "delete"),
+            ("c", "create"),
+            ("Enter", "play"),
+            ("Tab", "pane"),
+            ("a", "add"),
+            ("Q", "queue"),
+            ("H", "home"),
+            ("q", "quit"),
+        ],
+    }
+}
+
+fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
+    let max_w = area.width as usize;
+    if max_w < 10 {
+        return;
+    }
+
+    let hints = footer_hints(app);
+    let mut spans = vec![Span::raw(" ")];
+    let mut used = 1usize;
+
+    for (idx, (key, label)) in hints.into_iter().enumerate() {
+        let sep = if idx == 0 { "" } else { " · " };
+        let needed = sep.chars().count() + key.chars().count() + 1 + label.chars().count();
+        if used + needed > max_w.saturating_sub(1) {
+            break;
+        }
+        if !sep.is_empty() {
+            spans.push(Span::styled(sep, Style::default().add_modifier(Modifier::DIM)));
+        }
+        spans.push(Span::styled(
+            key,
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(
+            format!(" {label}"),
+            Style::default().add_modifier(Modifier::DIM),
+        ));
+        used += needed;
+    }
+
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn render_header(frame: &mut Frame, app: &mut App, area: Rect) {

@@ -597,3 +597,78 @@ fn test_track_queue_enqueue_reorder_remove_and_render() {
     assert!(empty_screen.contains("Playback queue is empty"));
 }
 
+#[test]
+fn test_footer_shortcut_hint_bar_across_views_and_modes() {
+    let dir = TempDir::new().unwrap();
+    let store = LibraryStore::new(Some(dir.path().to_path_buf()));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut app = App::new(store, false, tx);
+
+    let backend = TestBackend::new(110, 30);
+    let mut terminal = Terminal::new(backend).unwrap();
+
+    // Home view shows ? help, / search, q quit on the bottom footer row (y = 29)
+    terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+    let home_screen = buffer_text(&terminal);
+    let home_footer = home_screen.lines().last().unwrap_or("");
+    assert!(home_footer.contains("? help"));
+    assert!(home_footer.contains("/ search"));
+    assert!(home_footer.contains("q quit"));
+
+    // Queue view surfaces ? help, / search, d delete
+    app.view = View::Queue;
+    terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+    let queue_screen = buffer_text(&terminal);
+    let queue_footer = queue_screen.lines().last().unwrap_or("");
+    assert!(queue_footer.contains("? help"));
+    assert!(queue_footer.contains("/ search"));
+    assert!(queue_footer.contains("d delete"));
+
+    // Playlists view surfaces ? help, / search, d delete, c create
+    app.view = View::Playlists;
+    terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+    let playlists_screen = buffer_text(&terminal);
+    let playlists_footer = playlists_screen.lines().last().unwrap_or("");
+    assert!(playlists_footer.contains("? help"));
+    assert!(playlists_footer.contains("/ search"));
+    assert!(playlists_footer.contains("d delete"));
+    assert!(playlists_footer.contains("c create"));
+
+    // Tracks view surfaces ? help, / search, e/E queue/next
+    app.view = View::Tracks;
+    terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+    let tracks_screen = buffer_text(&terminal);
+    let tracks_footer = tracks_screen.lines().last().unwrap_or("");
+    assert!(tracks_footer.contains("? help"));
+    assert!(tracks_footer.contains("/ search"));
+    assert!(tracks_footer.contains("e/E queue/next"));
+
+    // Search input mode switches footer to search hints
+    app.input_mode = true;
+    terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+    let input_screen = buffer_text(&terminal);
+    let input_footer = input_screen.lines().last().unwrap_or("");
+    assert!(input_footer.contains("Enter search"));
+    assert!(input_footer.contains("Esc cancel"));
+    app.input_mode = false;
+
+    // Volume mode switches footer to volume hints
+    app.volume_mode = true;
+    terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+    let vol_screen = buffer_text(&terminal);
+    let vol_footer = vol_screen.lines().last().unwrap_or("");
+    assert!(vol_footer.contains("←/→ vol ±5%"));
+    assert!(vol_footer.contains("m mute"));
+    app.volume_mode = false;
+
+    // Narrow 80x24 terminal clips cleanly without wrapping or mid-word cutoff
+    let narrow_backend = TestBackend::new(80, 24);
+    let mut narrow_terminal = Terminal::new(narrow_backend).unwrap();
+    app.view = View::Queue;
+    narrow_terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+    let narrow_screen = buffer_text(&narrow_terminal);
+    let narrow_footer = narrow_screen.lines().last().unwrap_or("");
+    assert!(narrow_footer.contains("? help · / search · d delete"));
+}
+
+
