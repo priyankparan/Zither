@@ -55,7 +55,6 @@ zither auth            # Run YouTube Music OAuth setup
 
 ## Keybinds
 - `?` — Toggle Help overlay (or click `[ ? Help ]`)
-- `1`–`5` — Launch Quick Mixes from Home
 - `/` or `s` — Search YouTube Music or paste playlist URL (`↑`/`↓` recalls past queries)
 - `Ctrl+F` — Filter/jump within Tracks, Queue, or Playlists (`Ctrl+N` next match, `Esc` clear)
 - `R` or `Ctrl+R` — Open searchable query history modal

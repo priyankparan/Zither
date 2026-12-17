@@ -171,7 +171,7 @@ fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
             ("?", "help"),
             ("/", "search"),
             ("Enter", "play"),
-            ("1-5", "mix"),
+            ("L", "lyrics"),
             ("b", "save"),
             ("e", "queue"),
             ("R", "history"),
