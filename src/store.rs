@@ -6,6 +6,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserAuth {
+    pub cookie: String,
+    pub sapisid: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
     pub normalize: bool,
@@ -634,6 +640,29 @@ impl LibraryStore {
 
     pub fn delete_oauth_tokens(&self) {
         let path = self.data_dir.join("oauth.json");
+        if path.exists() {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    pub fn load_browser_auth(&self) -> Option<BrowserAuth> {
+        let path = self.data_dir.join("browser_auth.json");
+        let raw = fs::read_to_string(path).ok()?;
+        let auth: BrowserAuth = serde_json::from_str(&raw).ok()?;
+        if auth.cookie.trim().is_empty() || auth.sapisid.trim().is_empty() {
+            None
+        } else {
+            Some(auth)
+        }
+    }
+
+    pub fn save_browser_auth(&self, auth: &BrowserAuth) -> Result<(), String> {
+        write_json_atomic(&self.data_dir.join("browser_auth.json"), auth, true)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn delete_browser_auth(&self) {
+        let path = self.data_dir.join("browser_auth.json");
         if path.exists() {
             let _ = fs::remove_file(path);
         }

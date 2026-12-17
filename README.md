@@ -42,10 +42,10 @@ zither --search <q>    # Launch and search YouTube Music
 zither auth            # Run YouTube Music OAuth setup
 ```
 
-### YouTube Music Sync Setup (Google OAuth)
-1. Create a Google Cloud **OAuth Client ID** (**Desktop app** *or* **TVs and Limited Input devices**) with **YouTube Data API v3** enabled.
-2. Either set `ZITHER_YTMUSIC_CLIENT_ID` and `ZITHER_YTMUSIC_CLIENT_SECRET`, or enter them when prompted.
-3. Press `O` inside Zither (or run `zither auth`) to automatically open your browser and authorize your account (supports both Desktop localhost callback and TV Device Code flow).
+### YouTube Music Sync Setup (1-Click Browser Connect)
+- Press **`O`** inside Zither and pick **`1` (Brave)**, **`2` (Firefox)**, or **`3` (Chromium)** — or run `zither auth brave` (or `firefox` / `chromium`).
+- Zither reads only your `youtube.com` session cookies via `yt-dlp`, computes `SAPISIDHASH` locally, and stores them strictly on your machine (`$XDG_DATA_HOME/zither/browser_auth.json` with `0600` permissions) — never in GitHub.
+- *(Optional advanced)* Press **`o`** inside the `O` modal to use a Google Cloud OAuth Client ID instead.
 
 ## Keybinds
 - `?` — Toggle Help overlay (or click `[ ? Help ]`)
