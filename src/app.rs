@@ -181,6 +181,7 @@ pub struct App {
     pub help_btn_bounds: Option<Rect>,
     pub list_bounds: Option<Rect>,
     pub progress_bounds: Option<Rect>,
+    pub play_btn_bounds: Option<Rect>,
     pub playlist_list_bounds: Option<Rect>,
     pub playlist_tracks_bounds: Option<Rect>,
     pub filter_mode: bool,
@@ -254,6 +255,7 @@ impl App {
             help_btn_bounds: None,
             list_bounds: None,
             progress_bounds: None,
+            play_btn_bounds: None,
             playlist_list_bounds: None,
             playlist_tracks_bounds: None,
             filter_mode: false,
@@ -1048,6 +1050,15 @@ impl App {
                 if self.show_help {
                     self.show_help = false;
                     return true;
+                }
+                if let Some(pbb) = self.play_btn_bounds {
+                    if mouse.row == pbb.y
+                        && mouse.column >= pbb.x
+                        && mouse.column < pbb.x.saturating_add(pbb.width)
+                    {
+                        self.emit(Effect::TogglePause);
+                        return true;
+                    }
                 }
                 if let Some(pb) = self.progress_bounds {
                     if mouse.row == pb.y

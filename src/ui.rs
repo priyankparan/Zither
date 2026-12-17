@@ -1111,6 +1111,7 @@ fn render_now_playing(frame: &mut Frame, app: &mut App, area: Rect) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
     app.progress_bounds = None;
+    app.play_btn_bounds = None;
 
     let iw = inner.width.saturating_sub(2) as usize;
     let vol_s = format_volume_slider(
@@ -1128,7 +1129,10 @@ fn render_now_playing(frame: &mut Frame, app: &mut App, area: Rect) {
     };
 
     if let Some(track) = &app.current_track {
-        let icon = if app.state.paused { "⏸" } else { "▶" };
+        let icon = if app.state.paused { "▶" } else { "⏸" };
+        if inner.height >= 1 && inner.width >= 3 {
+            app.play_btn_bounds = Some(Rect::new(inner.x + 1, inner.y, 2, 1));
+        }
         let np_line = format!(
             " {icon} {} — {}",
             sanitize_text(&track.title),
