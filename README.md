@@ -34,6 +34,12 @@ Or run directly from the repo:
 ./bin/zither
 ```
 
+Uninstall with one command:
+```bash
+./uninstall.sh          # keeps playlists/history/OAuth in ~/.local/share/zither
+./uninstall.sh --purge  # removes everything including user data
+```
+
 ### CLI Usage
 ```bash
 zither                 # Launch TUI
