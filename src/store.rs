@@ -5,6 +5,33 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppSettings {
+    #[serde(default)]
+    pub normalize: bool,
+    #[serde(default = "default_true")]
+    pub radio: bool,
+    #[serde(default)]
+    pub shuffle: bool,
+    #[serde(default)]
+    pub repeat: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            normalize: false,
+            radio: true,
+            shuffle: false,
+            repeat: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OAuthClientCredentials {
     pub client_id: String,
@@ -224,6 +251,19 @@ impl LibraryStore {
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    pub fn load_settings(&self) -> AppSettings {
+        let path = self.data_dir.join("settings.json");
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return AppSettings::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    pub fn save_settings(&self, settings: &AppSettings) {
+        let path = self.data_dir.join("settings.json");
+        let _ = write_json_atomic(&path, settings, false);
     }
 
     pub fn history(&self) -> Vec<Track> {
@@ -597,5 +637,25 @@ impl LibraryStore {
         if path.exists() {
             let _ = fs::remove_file(path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persists_and_loads_app_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LibraryStore::new(Some(dir.path().to_path_buf()));
+        let settings = AppSettings {
+            normalize: true,
+            radio: false,
+            shuffle: true,
+            repeat: true,
+        };
+        store.save_settings(&settings);
+        let loaded = store.load_settings();
+        assert_eq!(loaded, settings);
     }
 }

@@ -891,6 +891,8 @@ fn render_queue(frame: &mut Frame, app: &mut App, area: Rect) {
 
 fn render_playlists(frame: &mut Frame, app: &mut App, area: Rect) {
     let current_pl = app.current_playlist();
+    app.playlist_list_bounds = None;
+    app.playlist_tracks_bounds = None;
     if area.width >= 70 {
         let left_w = ((area.width as usize * 36) / 100).clamp(26, 38) as u16;
         let cols = Layout::default()
@@ -901,6 +903,8 @@ fn render_playlists(frame: &mut Frame, app: &mut App, area: Rect) {
                 Constraint::Min(10),
             ])
             .split(area);
+        app.playlist_list_bounds = Some(cols[0]);
+        app.playlist_tracks_bounds = Some(cols[2]);
         render_playlists_list_pane(
             frame,
             app,
@@ -915,8 +919,10 @@ fn render_playlists(frame: &mut Frame, app: &mut App, area: Rect) {
             app.playlist_focus == PlaylistFocus::Tracks,
         );
     } else if app.playlist_focus == PlaylistFocus::Tracks && current_pl.is_some() {
+        app.playlist_tracks_bounds = Some(area);
         render_playlist_tracks_pane(frame, app, area, current_pl.as_ref(), true);
     } else {
+        app.playlist_list_bounds = Some(area);
         render_playlists_list_pane(frame, app, area, true);
     }
 }
@@ -1528,6 +1534,7 @@ fn render_help_modal(frame: &mut Frame, app: &mut App, area: Rect) {
         ("Tab", "Switch focus or cycle Tracks / Queue"),
         ("SECTION", "Search & History"),
         ("/  or  s", "Search YouTube Music or playlist URL"),
+        ("Ctrl+F", "Filter/jump within Tracks, Queue, or Playlists"),
         ("R  or  Ctrl+R", "Searchable query history (re-run searches)"),
         ("↑ / ↓ (in Search)", "Cycle matching past queries"),
         ("Ctrl+U  /  Esc", "Clear search text / cancel typing"),

@@ -729,7 +729,7 @@ pub async fn search_tracks(
                     }
                 }
             }
-        } else if client.is_authenticated() {
+        } else {
             if let Ok(res) = client.search_songs(target, limit).await {
                 if !res.is_empty() {
                     return Ok(res);

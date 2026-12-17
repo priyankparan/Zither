@@ -52,6 +52,11 @@ async fn main() {
     let store = LibraryStore::new(None);
     let ytm = YTMusicClient::new(store.clone());
 
+    if args.get(1).is_some_and(|a| a == "--help" || a == "-h") {
+        println!("Zither - Terminal YouTube Music player\n\nUsage:\n  zither                 Launch TUI\n  zither <query|url>     Launch and search/load playlist immediately\n  zither --search <q>    Launch and search YouTube Music\n  zither auth            Run YouTube Music OAuth setup");
+        return;
+    }
+
     if args
         .get(1)
         .is_some_and(|a| a == "auth" || a == "--auth" || a == "login")
@@ -65,6 +70,18 @@ async fn main() {
         return;
     }
 
+    let initial_query: Option<String> = match args.get(1).map(String::as_str) {
+        Some("--search" | "-s" | "--url") => {
+            let joined = args[2..].join(" ").trim().to_string();
+            (!joined.is_empty()).then_some(joined)
+        }
+        Some(_) => {
+            let joined = args[1..].join(" ").trim().to_string();
+            (!joined.is_empty()).then_some(joined)
+        }
+        None => None,
+    };
+
     let panic_cache = cache.clone();
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -73,7 +90,7 @@ async fn main() {
         default_hook(info);
     }));
 
-    if let Err(err) = run_tui(cache.clone(), store, ytm).await {
+    if let Err(err) = run_tui(cache.clone(), store, ytm, initial_query).await {
         restore_terminal_best_effort();
         cache.clear_all();
         eprintln!("Zither error: {err}");
@@ -87,6 +104,7 @@ async fn run_tui(
     cache: CacheManager,
     store: LibraryStore,
     ytm: YTMusicClient,
+    initial_query: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -101,6 +119,13 @@ async fn run_tui(
 
     let player = Arc::new(MpvController::new(cache.clone(), None, None));
     let mut app = App::new(store.clone(), ytm.is_authenticated(), eff_tx);
+    if app.normalize {
+        player.set_normalize(true);
+    }
+    if let Some(q) = initial_query {
+        app.query = q.clone();
+        app.start_search(&q);
+    }
 
     if let Err(err) = {
         let p = player.clone();
@@ -144,6 +169,15 @@ async fn run_tui(
                     let tx = fx_bg_tx.clone();
                     tokio::task::spawn_blocking(move || {
                         if let Err(e) = p.play_track(&track) {
+                            let _ = tx.send(BgEvent::PlayError(e));
+                        }
+                    });
+                }
+                Effect::RetryTrack(track) => {
+                    let p = fx_player.clone();
+                    let tx = fx_bg_tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        if let Err(e) = p.play_track_fresh(&track) {
                             let _ = tx.send(BgEvent::PlayError(e));
                         }
                     });
