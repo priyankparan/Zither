@@ -75,7 +75,6 @@ pub enum Effect {
     ToggleMute,
     SetNormalize(bool),
     StartOAuth,
-    ImportBrowserAuth(String),
     CancelOAuth,
     CheckOAuthNow(String),
     OpenUrl(String),
@@ -1551,24 +1550,6 @@ impl App {
                     self.prompt_mode = Some(PromptMode::OAuthClientId);
                     self.prompt_text.clear();
                 }
-                KeyCode::Char('1') if !self.oauth_authenticated && self.oauth_info.is_none() => {
-                    self.oauth_error.clear();
-                    self.oauth_status = "Importing YouTube Music session from Brave...".to_string();
-                    self.emit(Effect::ImportBrowserAuth("brave".to_string()));
-                }
-                KeyCode::Char('2') if !self.oauth_authenticated && self.oauth_info.is_none() => {
-                    self.oauth_error.clear();
-                    self.oauth_status = "Importing YouTube Music session from Firefox...".to_string();
-                    self.emit(Effect::ImportBrowserAuth("firefox".to_string()));
-                }
-                KeyCode::Char('3') if !self.oauth_authenticated && self.oauth_info.is_none() => {
-                    self.oauth_error.clear();
-                    self.oauth_status = "Importing YouTube Music session from Chromium...".to_string();
-                    self.emit(Effect::ImportBrowserAuth("chromium".to_string()));
-                }
-                KeyCode::Char('o') if !self.oauth_authenticated && self.oauth_info.is_none() => {
-                    self.start_browser_oauth();
-                }
                 _ => {}
             }
             return true;
@@ -1583,10 +1564,13 @@ impl App {
             return true;
         }
         if matches!(key.code, KeyCode::Char('O')) {
-            self.oauth_error.clear();
-            self.oauth_info = None;
-            self.oauth_status.clear();
-            self.oauth_modal_open = true;
+            if self.oauth_authenticated {
+                self.oauth_error.clear();
+                self.oauth_info = None;
+                self.oauth_modal_open = true;
+            } else {
+                self.start_browser_oauth();
+            }
             return true;
         }
         if matches!(key.code, KeyCode::Char('y')) {

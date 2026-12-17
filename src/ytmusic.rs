@@ -1,5 +1,5 @@
 use crate::model::{parse_artist_title, parse_duration_text, Playlist, Track};
-use crate::store::{BrowserAuth, LibraryStore, OAuthClientCredentials, OAuthTokens};
+use crate::store::{LibraryStore, OAuthClientCredentials, OAuthTokens};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::io::{self, BufRead, Write};
@@ -52,99 +52,6 @@ fn innertube_context() -> Value {
         "user": {
             "lockedSafetyMode": false
         }
-    })
-}
-
-pub fn sha1_hex(input: &[u8]) -> String {
-    let mut h0: u32 = 0x67452301;
-    let mut h1: u32 = 0xEFCDAB89;
-    let mut h2: u32 = 0x98BADCFE;
-    let mut h3: u32 = 0x10325476;
-    let mut h4: u32 = 0xC3D2E1F0;
-
-    let mut msg = input.to_vec();
-    let bit_len = (input.len() as u64) * 8;
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in msg.chunks_exact(64) {
-        let mut w = [0u32; 80];
-        for (i, b) in chunk.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
-        for (i, &wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5A827999),
-                20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
-                _ => (b ^ c ^ d, 0xCA62C1D6),
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-        h0 = h0.wrapping_add(a);
-        h1 = h1.wrapping_add(b);
-        h2 = h2.wrapping_add(c);
-        h3 = h3.wrapping_add(d);
-        h4 = h4.wrapping_add(e);
-    }
-    format!("{h0:08x}{h1:08x}{h2:08x}{h3:08x}{h4:08x}")
-}
-
-pub fn sapisidhash_header(sapisid: &str, timestamp_s: i64) -> String {
-    let payload = format!("{timestamp_s} {sapisid} https://music.youtube.com");
-    let digest = sha1_hex(payload.as_bytes());
-    format!("SAPISIDHASH {timestamp_s}_{digest}")
-}
-
-pub fn parse_netscape_youtube_cookies(raw: &str) -> Result<BrowserAuth, String> {
-    let mut pairs = Vec::new();
-    let mut sapisid = None;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let cols: Vec<&str> = trimmed.split('\t').collect();
-        if cols.len() < 7 {
-            continue;
-        }
-        let domain = cols[0].trim();
-        if !domain.ends_with("youtube.com") {
-            continue;
-        }
-        let name = cols[5].trim();
-        let value = cols[6].trim();
-        if name.is_empty() {
-            continue;
-        }
-        if name == "SAPISID" || (sapisid.is_none() && (name == "__Secure-3PAPISID" || name == "__Secure-1PAPISID")) {
-            sapisid = Some(value.to_string());
-        }
-        pairs.push(format!("{name}={value}"));
-    }
-    let sid = sapisid.ok_or_else(|| {
-        "Not signed into YouTube Music in this browser (SAPISID cookie missing)".to_string()
-    })?;
-    Ok(BrowserAuth {
-        cookie: pairs.join("; "),
-        sapisid: sid,
     })
 }
 
@@ -201,14 +108,12 @@ pub struct YTMusicClient {
     http: reqwest::Client,
     store: LibraryStore,
     tokens: Arc<Mutex<Option<OAuthTokens>>>,
-    browser_auth: Arc<Mutex<Option<BrowserAuth>>>,
     last_error: Arc<Mutex<Option<String>>>,
 }
 
 impl YTMusicClient {
     pub fn new(store: LibraryStore) -> Self {
         let loaded = store.load_oauth_tokens();
-        let loaded_browser = store.load_browser_auth();
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(20))
             .user_agent("Mozilla/5.0 (X11; Linux x86_64) Zither/0.2")
@@ -218,75 +123,24 @@ impl YTMusicClient {
             http,
             store,
             tokens: Arc::new(Mutex::new(loaded)),
-            browser_auth: Arc::new(Mutex::new(loaded_browser)),
             last_error: Arc::new(Mutex::new(None)),
         }
     }
 
     pub fn is_authenticated(&self) -> bool {
-        let has_browser = self
-            .browser_auth
-            .lock()
-            .map(|g| g.is_some())
-            .unwrap_or(false);
-        let has_oauth = self
-            .tokens
+        self.tokens
             .lock()
             .map(|g| g.as_ref().is_some_and(|t| !t.access_token.is_empty()))
-            .unwrap_or(false);
-        has_browser || has_oauth
+            .unwrap_or(false)
     }
 
     pub fn reload_from_disk(&self) -> bool {
         let loaded = self.store.load_oauth_tokens();
-        let loaded_browser = self.store.load_browser_auth();
-        let ok = loaded.is_some() || loaded_browser.is_some();
+        let ok = loaded.is_some();
         if let Ok(mut g) = self.tokens.lock() {
             *g = loaded;
         }
-        if let Ok(mut g) = self.browser_auth.lock() {
-            *g = loaded_browser;
-        }
         ok
-    }
-
-    pub fn import_browser_cookies(&self, browser: &str) -> Result<(), String> {
-        let tmp = std::env::temp_dir().join(format!("zither-cookies-{}.txt", std::process::id()));
-        let _ = std::fs::remove_file(&tmp);
-        let tmp_str = tmp.to_string_lossy().to_string();
-        let out = Command::new("yt-dlp")
-            .args([
-                "--cookies-from-browser",
-                browser,
-                "--cookies",
-                &tmp_str,
-                "--skip-download",
-                "--no-warnings",
-                "https://music.youtube.com",
-            ])
-            .output()
-            .map_err(|e| format!("Failed to run yt-dlp: {e}"))?;
-
-        let raw = std::fs::read_to_string(&tmp).unwrap_or_default();
-        let _ = std::fs::remove_file(&tmp);
-
-        if raw.trim().is_empty() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            let msg = err
-                .lines()
-                .rev()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or("Could not read cookies from browser");
-            return Err(msg.trim().to_string());
-        }
-
-        let auth = parse_netscape_youtube_cookies(&raw)?;
-        self.store.save_browser_auth(&auth)?;
-        if let Ok(mut g) = self.browser_auth.lock() {
-            *g = Some(auth);
-        }
-        self.set_last_error(None);
-        Ok(())
     }
 
     pub fn set_last_error(&self, err: Option<String>) {
@@ -303,12 +157,8 @@ impl YTMusicClient {
         if let Ok(mut g) = self.tokens.lock() {
             *g = None;
         }
-        if let Ok(mut g) = self.browser_auth.lock() {
-            *g = None;
-        }
         self.set_last_error(None);
         self.store.delete_oauth_tokens();
-        self.store.delete_browser_auth();
     }
 
     pub async fn run_loopback_oauth(&self) -> Result<(), String> {
@@ -692,10 +542,7 @@ impl YTMusicClient {
         }
 
         let url = format!("{YTM_BASE}/{endpoint}?prettyPrint=false");
-        let browser_auth = self.browser_auth.lock().ok().and_then(|g| g.clone());
-        let mut token = if browser_auth.is_some() {
-            None
-        } else if require_auth {
+        let mut token = if require_auth {
             Some(self.access_token(false).await?)
         } else {
             self.access_token(false).await.ok()
@@ -710,13 +557,7 @@ impl YTMusicClient {
                 .header("Content-Type", "application/json")
                 .json(&body);
 
-            if let Some(ba) = &browser_auth {
-                req = req
-                    .header("Cookie", &ba.cookie)
-                    .header("Authorization", sapisidhash_header(&ba.sapisid, now_unix()))
-                    .header("X-Origin", "https://music.youtube.com")
-                    .header("X-Goog-AuthUser", "0");
-            } else if let Some(tok) = &token {
+            if let Some(tok) = &token {
                 req = req
                     .header("Authorization", format!("Bearer {tok}"))
                     .header("X-Goog-AuthUser", "0");

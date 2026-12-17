@@ -61,18 +61,6 @@ async fn main() {
         .get(1)
         .is_some_and(|a| a == "auth" || a == "--auth" || a == "login")
     {
-        if let Some(browser) = args.get(2).map(String::as_str) {
-            match ytm.import_browser_cookies(browser) {
-                Ok(()) => println!("Connected YouTube Music session from {browser}!"),
-                Err(err) => {
-                    eprintln!("Browser import error ({browser}): {err}");
-                    cache.clear_all();
-                    std::process::exit(1);
-                }
-            }
-            cache.clear_all();
-            return;
-        }
         if let Err(err) = ytm.run_cli_oauth().await {
             eprintln!("OAuth error: {err}");
             cache.clear_all();
@@ -264,18 +252,6 @@ async fn run_tui(
                     if let Ok(g) = fx_cancel.lock() {
                         g.cancel();
                     }
-                }
-                Effect::ImportBrowserAuth(browser) => {
-                    let ytm_c = fx_ytm.clone();
-                    let tx = fx_bg_tx.clone();
-                    tokio::task::spawn_blocking(move || match ytm_c.import_browser_cookies(&browser) {
-                        Ok(()) => {
-                            let _ = tx.send(BgEvent::OAuthSuccess);
-                        }
-                        Err(e) => {
-                            let _ = tx.send(BgEvent::OAuthError(e));
-                        }
-                    });
                 }
                 Effect::StartOAuth => {
                     let new_cancel = CancelHandle::default();

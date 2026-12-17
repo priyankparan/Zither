@@ -1338,30 +1338,19 @@ fn render_oauth_modal(frame: &mut Frame, app: &App, area: Rect) {
         )));
         footer = "y sync now · l re-auth browser · x disconnect · Esc close";
     } else {
-        if app.oauth_status.is_empty() {
-            lines.push(Line::from(Span::styled(
-                format!(" {}", truncate("Connect using your signed-in browser (local only):", iw)),
-                Style::default().add_modifier(Modifier::DIM),
-            )));
-            lines.push(Line::raw(""));
-            lines.push(Line::from(format!(" {}", truncate("1  Brave", iw))));
-            lines.push(Line::from(format!(" {}", truncate("2  Firefox", iw))));
-            lines.push(Line::from(format!(" {}", truncate("3  Chromium", iw))));
-            lines.push(Line::from(Span::styled(
-                format!(" {}", truncate("o  Google Cloud OAuth (Client ID)", iw)),
-                Style::default().add_modifier(Modifier::DIM),
-            )));
-            footer = "1/2/3 import browser · o OAuth · Esc cancel";
+        let spinner = SPINNER[app.tick % SPINNER.len()];
+        let st = if app.oauth_status.is_empty() {
+            "Starting OAuth..."
         } else {
-            let spinner = SPINNER[app.tick % SPINNER.len()];
-            lines.push(Line::raw(""));
-            lines.push(Line::raw(""));
-            lines.push(Line::from(format!(
-                " {}",
-                truncate(&format!("{spinner} {}", app.oauth_status), iw)
-            )));
-            footer = "Esc cancel";
-        }
+            &app.oauth_status
+        };
+        lines.push(Line::raw(""));
+        lines.push(Line::raw(""));
+        lines.push(Line::from(format!(
+            " {}",
+            truncate(&format!("{spinner} {st}"), iw)
+        )));
+        footer = "Esc cancel";
     }
 
     while lines.len() < inner.height.saturating_sub(1) as usize {
