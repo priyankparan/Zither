@@ -265,6 +265,28 @@ async fn run_tui(
                         let info = match ytm_c.begin_browser_oauth().await {
                             Ok(i) => i,
                             Err(err) => {
+                                let lower = err.to_lowercase();
+                                if lower.contains("unauthorized_client")
+                                    || lower.contains("not enabled")
+                                    || lower.contains("invalid")
+                                {
+                                    let _ = tx.send(BgEvent::OAuthStatus(
+                                        "Opening browser for Desktop OAuth...".to_string(),
+                                    ));
+                                    match ytm_c.run_loopback_oauth().await {
+                                        Ok(()) => {
+                                            if !new_cancel.is_cancelled() {
+                                                let _ = tx.send(BgEvent::OAuthSuccess);
+                                            }
+                                        }
+                                        Err(lerr) => {
+                                            if !new_cancel.is_cancelled() {
+                                                let _ = tx.send(BgEvent::OAuthError(lerr));
+                                            }
+                                        }
+                                    }
+                                    return;
+                                }
                                 if !new_cancel.is_cancelled() {
                                     let _ = tx.send(BgEvent::OAuthError(err));
                                 }

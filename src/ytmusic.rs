@@ -6,9 +6,12 @@ use std::io::{self, BufRead, Write};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use url::Url;
 
 const YTM_BASE: &str = "https://music.youtube.com/youtubei/v1";
+const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const DEVICE_CODE_URL: &str = "https://oauth2.googleapis.com/device/code";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const YTM_SCOPE: &str = "https://www.googleapis.com/auth/youtube";
@@ -50,6 +53,24 @@ fn innertube_context() -> Value {
             "lockedSafetyMode": false
         }
     })
+}
+
+pub fn parse_loopback_code(http_request: &str) -> Result<String, String> {
+    let first_line = http_request.lines().next().unwrap_or("");
+    let target = first_line
+        .split_whitespace()
+        .nth(1)
+        .ok_or_else(|| "Malformed OAuth callback request".to_string())?;
+    let url = Url::parse(&format!("http://127.0.0.1{target}"))
+        .map_err(|e| format!("Invalid OAuth callback URL: {e}"))?;
+    if let Some((_, err)) = url.query_pairs().find(|(k, _)| k == "error") {
+        return Err(format!("Google OAuth denied: {err}"));
+    }
+    url.query_pairs()
+        .find(|(k, _)| k == "code")
+        .map(|(_, v)| v.to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "OAuth callback missing code".to_string())
 }
 
 pub fn open_browser_url(url: &str) -> bool {
@@ -138,6 +159,128 @@ impl YTMusicClient {
         }
         self.set_last_error(None);
         self.store.delete_oauth_tokens();
+    }
+
+    pub async fn run_loopback_oauth(&self) -> Result<(), String> {
+        let creds = self
+            .store
+            .load_client_credentials()
+            .ok_or_else(|| "Missing Google OAuth Client ID & Secret".to_string())?;
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("Failed to bind localhost OAuth port: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("Failed to read OAuth port: {e}"))?
+            .port();
+        let redirect_uri = format!("http://127.0.0.1:{port}");
+
+        let mut auth_url = Url::parse(AUTH_URL).map_err(|e| format!("Invalid auth URL: {e}"))?;
+        auth_url
+            .query_pairs_mut()
+            .append_pair("client_id", creds.client_id.trim())
+            .append_pair("redirect_uri", &redirect_uri)
+            .append_pair("response_type", "code")
+            .append_pair("scope", YTM_SCOPE)
+            .append_pair("access_type", "offline")
+            .append_pair("prompt", "consent");
+
+        if !open_browser_url(auth_url.as_str()) {
+            return Err("Could not open browser for Google OAuth".to_string());
+        }
+
+        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(300), listener.accept())
+            .await
+            .map_err(|_| "Timed out waiting for Google OAuth browser callback".to_string())?
+            .map_err(|e| format!("OAuth callback accept failed: {e}"))?;
+
+        let mut buf = [0u8; 4096];
+        let n = stream
+            .read(&mut buf)
+            .await
+            .map_err(|e| format!("Failed reading OAuth callback: {e}"))?;
+        let req_text = String::from_utf8_lossy(&buf[..n]);
+        let code_res = parse_loopback_code(&req_text);
+
+        let body = if code_res.is_ok() {
+            "<html><body><h2>Zither connected to YouTube Music!</h2><p>You can close this tab and return to Zither.</p></body></html>"
+        } else {
+            "<html><body><h2>Zither OAuth failed</h2><p>Check the Zither terminal for details.</p></body></html>"
+        };
+        let http_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(http_resp.as_bytes()).await;
+        let _ = stream.shutdown().await;
+
+        let code = code_res?;
+        let resp = self
+            .http
+            .post(TOKEN_URL)
+            .form(&[
+                ("client_id", creds.client_id.as_str()),
+                ("client_secret", creds.client_secret.as_str()),
+                ("code", code.as_str()),
+                ("grant_type", "authorization_code"),
+                ("redirect_uri", redirect_uri.as_str()),
+            ])
+            .send()
+            .await
+            .map_err(|e| format!("OAuth token exchange failed: {e}"))?;
+        let status = resp.status();
+        let data: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("Invalid OAuth token response: {e}"))?;
+        if !status.is_success() {
+            let msg = data
+                .get("error_description")
+                .or_else(|| data.get("error"))
+                .and_then(Value::as_str)
+                .unwrap_or("OAuth token exchange failed");
+            return Err(msg.to_string());
+        }
+        let access_token = data
+            .get("access_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "OAuth response missing access_token".to_string())?
+            .to_string();
+        let refresh_token = data
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let expires_in = data.get("expires_in").and_then(Value::as_i64);
+        let tokens = OAuthTokens {
+            access_token,
+            refresh_token,
+            token_type: data
+                .get("token_type")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            expires_in,
+            expires_at: expires_in.map(|sec| {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64 + sec)
+                    .unwrap_or(sec)
+            }),
+            scope: data
+                .get("scope")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        };
+        self.store.save_oauth_tokens(&tokens)?;
+        if let Ok(mut g) = self.tokens.lock() {
+            *g = Some(tokens);
+        }
+        self.set_last_error(None);
+        Ok(())
     }
 
     pub async fn begin_browser_oauth(&self) -> Result<DeviceCodeInfo, String> {
