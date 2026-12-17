@@ -713,6 +713,41 @@ impl YTMusicClient {
         Ok(tracks)
     }
 
+    pub async fn get_radio_tracks(&self, seed_id: &str, limit: usize) -> Result<Vec<Track>, String> {
+        let mut tracks = Vec::new();
+        let mut seen = HashSet::new();
+        seen.insert(seed_id.to_string());
+
+        if let Ok(resp) = self
+            .innertube_post(
+                "next",
+                json!({
+                    "videoId": seed_id,
+                    "playlistId": format!("RDAMVM{seed_id}"),
+                    "isAudioOnly": true,
+                }),
+                false,
+            )
+            .await
+        {
+            collect_radio_tracks(&resp, &mut tracks, &mut seen, limit);
+        }
+
+        if !tracks.is_empty() {
+            return Ok(tracks);
+        }
+
+        let url = format!("https://music.youtube.com/watch?v={seed_id}&list=RDAMVM{seed_id}");
+        let fallback = tokio::task::spawn_blocking(move || search_via_ytdlp(&url, limit + 1))
+            .await
+            .map_err(|e| format!("Radio worker failed: {e}"))??;
+        Ok(fallback
+            .into_iter()
+            .filter(|t| t.id != seed_id && t.duration.is_none_or(|d| d <= 900))
+            .take(limit)
+            .collect())
+    }
+
     pub async fn get_playlist_tracks(&self, playlist_id: &str, limit: usize) -> Result<Vec<(Track, Option<String>)>, String> {
         let browse_id = if playlist_id.starts_with("VL")
             || playlist_id.starts_with("FE")
@@ -1008,10 +1043,11 @@ pub async fn search_tracks(
 }
 
 fn search_via_ytdlp(target: &str, limit: usize) -> Result<Vec<Track>, String> {
-    let ytdlp_target = if target.starts_with("http://") || target.starts_with("https://") {
+    let is_url = target.starts_with("http://") || target.starts_with("https://");
+    let ytdlp_target = if is_url {
         target.to_string()
     } else {
-        format!("ytsearch{limit}:{target}")
+        format!("ytsearch{limit}:{target} official audio")
     };
 
     let out = Command::new("yt-dlp")
@@ -1207,6 +1243,89 @@ pub fn parse_innertube_responsive_item(item: &Value) -> Option<(Track, Option<St
     ))
 }
 
+fn parse_playlist_panel_video_renderer(item: &Value) -> Option<Track> {
+    let vid = item.get("videoId")?.as_str()?.trim();
+    if vid.is_empty() {
+        return None;
+    }
+    let title = item
+        .get("title")
+        .map(join_runs_text)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if title.is_empty() {
+        return None;
+    }
+    let artist = item
+        .get("longBylineText")
+        .or_else(|| item.get("shortBylineText"))
+        .and_then(|v| v.get("runs"))
+        .and_then(Value::as_array)
+        .and_then(|runs| {
+            runs.iter()
+                .filter_map(|r| r.get("text").and_then(Value::as_str))
+                .map(str::trim)
+                .find(|s| !s.is_empty() && *s != "•" && *s != ",")
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "YouTube Music".to_string());
+    let duration = item
+        .get("lengthText")
+        .map(join_runs_text)
+        .and_then(|s| parse_duration_text(&s));
+    if duration.is_some_and(|d| d > 900) {
+        return None;
+    }
+    Some(Track {
+        id: vid.to_string(),
+        title,
+        artist,
+        url: format!("https://music.youtube.com/watch?v={vid}"),
+        duration,
+    })
+}
+
+fn collect_radio_tracks(
+    node: &Value,
+    out: &mut Vec<Track>,
+    seen: &mut HashSet<String>,
+    limit: usize,
+) {
+    if out.len() >= limit {
+        return;
+    }
+    match node {
+        Value::Object(map) => {
+            if let Some(item) = map.get("playlistPanelVideoRenderer") {
+                if let Some(track) = parse_playlist_panel_video_renderer(item) {
+                    if seen.insert(track.id.clone()) {
+                        out.push(track);
+                        if out.len() >= limit {
+                            return;
+                        }
+                    }
+                }
+            }
+            for v in map.values() {
+                collect_radio_tracks(v, out, seen, limit);
+                if out.len() >= limit {
+                    return;
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                collect_radio_tracks(v, out, seen, limit);
+                if out.len() >= limit {
+                    return;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn collect_renderer_tracks(
     node: &Value,
     out: &mut Vec<Track>,
@@ -1337,5 +1456,28 @@ mod tests {
         assert!(parse_loopback_code(bad_req, "xyz")
             .unwrap_err()
             .contains("CSRF"));
+    }
+
+    #[test]
+    fn parses_ytm_radio_panel_and_filters_long_compilations() {
+        let song = serde_json::json!({
+            "videoId": "abc123",
+            "title": { "runs": [{ "text": "Yellow" }] },
+            "longBylineText": { "runs": [{ "text": "Coldplay" }, { "text": " • " }, { "text": "Parachutes" }] },
+            "lengthText": { "runs": [{ "text": "4:27" }] }
+        });
+        let track = parse_playlist_panel_video_renderer(&song).expect("valid song");
+        assert_eq!(track.artist, "Coldplay");
+        assert_eq!(track.title, "Yellow");
+        assert_eq!(track.duration, Some(267));
+        assert_eq!(track.url, "https://music.youtube.com/watch?v=abc123");
+
+        let compilation = serde_json::json!({
+            "videoId": "long999",
+            "title": { "runs": [{ "text": "3 Hour Chill Mix" }] },
+            "longBylineText": { "runs": [{ "text": "Random Channel" }] },
+            "lengthText": { "runs": [{ "text": "3:00:00" }] }
+        });
+        assert!(parse_playlist_panel_video_renderer(&compilation).is_none());
     }
 }

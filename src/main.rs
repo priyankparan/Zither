@@ -206,10 +206,10 @@ async fn run_tui(
                     });
                 }
                 Effect::FetchRadio { seed_id, auto_play } => {
+                    let ytm_c = fx_ytm.clone();
                     let tx = fx_bg_tx.clone();
                     tokio::spawn(async move {
-                        let url = format!("https://www.youtube.com/watch?v={seed_id}&list=RD{seed_id}");
-                        let res = search_tracks(&url, 15, None).await;
+                        let res = ytm_c.get_radio_tracks(&seed_id, 15).await;
                         let _ = tx.send(BgEvent::RadioLoaded {
                             seed_id,
                             auto_play,
@@ -218,10 +218,10 @@ async fn run_tui(
                     });
                 }
                 Effect::FetchSuggestions(seed_id) => {
+                    let ytm_c = fx_ytm.clone();
                     let tx = fx_bg_tx.clone();
                     tokio::spawn(async move {
-                        let url = format!("https://www.youtube.com/watch?v={seed_id}&list=RD{seed_id}");
-                        let res = search_tracks(&url, 12, None).await;
+                        let res = ytm_c.get_radio_tracks(&seed_id, 12).await;
                         let _ = tx.send(BgEvent::SuggestionsLoaded(res));
                     });
                 }
