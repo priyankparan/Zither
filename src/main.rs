@@ -197,12 +197,16 @@ async fn run_tui(
                         let _ = p.resolve_stream_info(&track);
                     });
                 }
-                Effect::FetchRadio(seed_id) => {
+                Effect::FetchRadio { seed_id, auto_play } => {
                     let tx = fx_bg_tx.clone();
                     tokio::spawn(async move {
                         let url = format!("https://www.youtube.com/watch?v={seed_id}&list=RD{seed_id}");
                         let res = search_tracks(&url, 15, None).await;
-                        let _ = tx.send(BgEvent::RadioLoaded { seed_id, result: res });
+                        let _ = tx.send(BgEvent::RadioLoaded {
+                            seed_id,
+                            auto_play,
+                            result: res,
+                        });
                     });
                 }
                 Effect::FetchLyrics(track) => {

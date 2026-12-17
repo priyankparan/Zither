@@ -66,7 +66,10 @@ pub enum Effect {
     PlayTrack(Track),
     RetryTrack(Track),
     PrefetchTrack(Track),
-    FetchRadio(String),
+    FetchRadio {
+        seed_id: String,
+        auto_play: bool,
+    },
     FetchLyrics(Track),
     TogglePause,
     Seek(i64),
@@ -118,6 +121,7 @@ pub enum BgEvent {
     MprisSeek(i64),
     RadioLoaded {
         seed_id: String,
+        auto_play: bool,
         result: Result<Vec<Track>, String>,
     },
     LyricsLoaded {
@@ -408,6 +412,13 @@ impl App {
                 }
             }
         }
+        if self.radio && !self.radio_loading && !self.repeat && self.upcoming_count() <= 1 {
+            self.radio_loading = true;
+            self.emit(Effect::FetchRadio {
+                seed_id: track.id.clone(),
+                auto_play: false,
+            });
+        }
     }
 
     pub fn request_lyrics(&mut self, track: &Track) {
@@ -592,7 +603,10 @@ impl App {
                         if let Some(seed) = self.current_track.as_ref().map(|t| t.id.clone()) {
                             self.radio_loading = true;
                             self.status_msg = "Loading Radio Mix...".to_string();
-                            self.emit(Effect::FetchRadio(seed));
+                            self.emit(Effect::FetchRadio {
+                                seed_id: seed,
+                                auto_play: true,
+                            });
                             return;
                         }
                     }
@@ -937,7 +951,11 @@ impl App {
                 self.was_playing = false;
             }
             BgEvent::MprisSeek(secs) => self.emit(Effect::Seek(secs)),
-            BgEvent::RadioLoaded { seed_id: _, result } => {
+            BgEvent::RadioLoaded {
+                seed_id: _,
+                auto_play,
+                result,
+            } => {
                 self.radio_loading = false;
                 match result {
                     Ok(items) => {
@@ -949,16 +967,26 @@ impl App {
                                 added += 1;
                             }
                         }
-                        if added > 0 {
-                            self.play_index(start_idx);
-                        } else if !self.queue.is_empty() {
-                            self.play_index(0);
+                        if auto_play {
+                            if added > 0 {
+                                self.play_index(start_idx);
+                            } else if !self.queue.is_empty() {
+                                self.play_index(0);
+                            }
+                        } else if added > 0 {
+                            if let Some(cur) = self.current_index {
+                                if let Some(next) = self.queue.get(cur + 1).cloned() {
+                                    self.emit(Effect::PrefetchTrack(next));
+                                }
+                            }
                         }
                     }
                     Err(e) => {
-                        self.status_msg = format!("Radio error: {e}");
-                        if !self.queue.is_empty() {
-                            self.play_index(0);
+                        if auto_play {
+                            self.status_msg = format!("Radio error: {e}");
+                            if !self.queue.is_empty() {
+                                self.play_index(0);
+                            }
                         }
                     }
                 }
