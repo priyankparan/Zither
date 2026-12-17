@@ -1,3 +1,4 @@
+use crate::lyrics::LyricsData;
 use crate::model::{Playlist, Track, QUICK_MIXES};
 use crate::player::PlaybackState;
 use crate::store::LibraryStore;
@@ -13,6 +14,7 @@ pub enum View {
     Tracks,
     Playlists,
     Queue,
+    Lyrics,
 }
 
 impl View {
@@ -22,6 +24,7 @@ impl View {
             View::Tracks => "TRACKS",
             View::Playlists => "PLAYLISTS",
             View::Queue => "QUEUE",
+            View::Lyrics => "LYRICS",
         }
     }
 }
@@ -61,6 +64,9 @@ pub struct HomeRow {
 pub enum Effect {
     Search(String),
     PlayTrack(Track),
+    PrefetchTrack(Track),
+    FetchRadio(String),
+    FetchLyrics(Track),
     TogglePause,
     Seek(i64),
     SetVolume(i32),
@@ -107,6 +113,15 @@ pub enum BgEvent {
     MprisNext,
     MprisPrevious,
     MprisStop,
+    MprisSeek(i64),
+    RadioLoaded {
+        seed_id: String,
+        result: Result<Vec<Track>, String>,
+    },
+    LyricsLoaded {
+        track_id: String,
+        result: Result<LyricsData, String>,
+    },
 }
 
 pub struct App {
@@ -123,6 +138,13 @@ pub struct App {
     pub current_track: Option<Track>,
     pub shuffle: bool,
     pub repeat: bool,
+    pub radio: bool,
+    pub radio_loading: bool,
+
+    pub lyrics_track_id: Option<String>,
+    pub lyrics_data: Option<LyricsData>,
+    pub lyrics_loading: bool,
+    pub lyrics_error: Option<String>,
 
     pub active_playlist_name: Option<String>,
     pub playlist_idx: usize,
@@ -184,6 +206,12 @@ impl App {
             current_track: None,
             shuffle: false,
             repeat: false,
+            radio: true,
+            radio_loading: false,
+            lyrics_track_id: None,
+            lyrics_data: None,
+            lyrics_loading: false,
+            lyrics_error: None,
             active_playlist_name: None,
             playlist_idx: 0,
             playlist_track_idx: 0,
@@ -344,7 +372,30 @@ impl App {
                 video_id: track.id.clone(),
             });
         }
-        self.emit(Effect::PlayTrack(track));
+        self.emit(Effect::PlayTrack(track.clone()));
+        if self.view == View::Lyrics {
+            self.request_lyrics(&track);
+        }
+        if let Some(i) = index {
+            if !self.repeat && !self.shuffle {
+                if let Some(next) = self.queue.get(i + 1).cloned() {
+                    self.emit(Effect::PrefetchTrack(next));
+                }
+            }
+        }
+    }
+
+    pub fn request_lyrics(&mut self, track: &Track) {
+        if self.lyrics_track_id.as_deref() == Some(&track.id)
+            && (self.lyrics_loading || self.lyrics_data.is_some())
+        {
+            return;
+        }
+        self.lyrics_track_id = Some(track.id.clone());
+        self.lyrics_data = None;
+        self.lyrics_error = None;
+        self.lyrics_loading = true;
+        self.emit(Effect::FetchLyrics(track.clone()));
     }
 
     pub fn play_index(&mut self, idx: usize) {
@@ -501,7 +552,18 @@ impl App {
         } else {
             match self.current_index {
                 None => 0,
-                Some(i) => (i + 1) % self.queue.len(),
+                Some(i) if i + 1 < self.queue.len() => i + 1,
+                Some(_) => {
+                    if self.radio && !self.radio_loading {
+                        if let Some(seed) = self.current_track.as_ref().map(|t| t.id.clone()) {
+                            self.radio_loading = true;
+                            self.status_msg = "Loading Radio Mix...".to_string();
+                            self.emit(Effect::FetchRadio(seed));
+                            return;
+                        }
+                    }
+                    0
+                }
             }
         };
         self.play_index(idx);
@@ -588,6 +650,7 @@ impl App {
         match self.view {
             View::Tracks => self.tracks.get(self.selected).cloned(),
             View::Queue => self.queue.get(self.queue_idx).cloned(),
+            View::Lyrics => self.current_track.clone(),
             View::Home => {
                 let rows = self.home_rows();
                 rows.get(self.selected).and_then(|r| r.track.clone())
@@ -809,6 +872,47 @@ impl App {
             BgEvent::MprisStop => {
                 self.current_track = None;
                 self.was_playing = false;
+            }
+            BgEvent::MprisSeek(secs) => self.emit(Effect::Seek(secs)),
+            BgEvent::RadioLoaded { seed_id: _, result } => {
+                self.radio_loading = false;
+                match result {
+                    Ok(items) => {
+                        let start_idx = self.queue.len();
+                        let mut added = 0;
+                        for t in items {
+                            if !self.queue.iter().any(|q| q.id == t.id) {
+                                self.queue.push(t);
+                                added += 1;
+                            }
+                        }
+                        if added > 0 {
+                            self.play_index(start_idx);
+                        } else if !self.queue.is_empty() {
+                            self.play_index(0);
+                        }
+                    }
+                    Err(e) => {
+                        self.status_msg = format!("Radio error: {e}");
+                        if !self.queue.is_empty() {
+                            self.play_index(0);
+                        }
+                    }
+                }
+            }
+            BgEvent::LyricsLoaded { track_id, result } => {
+                if self.lyrics_track_id.as_deref() == Some(&track_id) {
+                    self.lyrics_loading = false;
+                    match result {
+                        Ok(data) => {
+                            self.lyrics_data = Some(data);
+                            self.lyrics_error = None;
+                        }
+                        Err(e) => {
+                            self.lyrics_error = Some(e);
+                        }
+                    }
+                }
             }
         }
     }
@@ -1195,6 +1299,20 @@ impl App {
                     self.scroll = 0;
                 }
             }
+            KeyCode::Char('L') => {
+                if self.view == View::Lyrics {
+                    self.view = View::Home;
+                } else {
+                    self.view = View::Lyrics;
+                    if let Some(track) = self.current_track.clone() {
+                        self.request_lyrics(&track);
+                    }
+                }
+            }
+            KeyCode::Char('A') => {
+                self.radio = !self.radio;
+                self.status_msg = format!("Auto-Radio: {}", if self.radio { "ON" } else { "OFF" });
+            }
             KeyCode::Tab => {
                 if self.view == View::Playlists {
                     if !self.store.playlists().is_empty() {
@@ -1372,6 +1490,7 @@ impl App {
                         self.queue_idx = (self.queue_idx + 1).min(self.queue.len() - 1);
                     }
                 }
+                View::Lyrics => {}
             },
             KeyCode::Up | KeyCode::Char('k') => match self.view {
                 View::Home => self.move_home_selection(-1),
@@ -1410,6 +1529,7 @@ impl App {
                             .saturating_sub(1);
                     }
                 }
+                View::Lyrics => {}
             },
             KeyCode::Enter => match self.view {
                 View::Home => {
@@ -1448,6 +1568,7 @@ impl App {
                         self.play_index(sel);
                     }
                 }
+                View::Lyrics => {}
             },
             KeyCode::Char(' ') => self.emit(Effect::TogglePause),
             KeyCode::Char('n') => self.play_next(),

@@ -13,6 +13,7 @@ use tokio::sync::mpsc;
 use tokio_util_cancel::CancelHandle;
 use zither::app::{App, BgEvent, Effect};
 use zither::cache::{CacheGuard, CacheManager};
+use zither::lyrics::fetch_lyrics;
 use zither::mpris::{MprisCommand, MprisService};
 use zither::player::MpvController;
 use zither::store::LibraryStore;
@@ -145,6 +146,30 @@ async fn run_tui(
                         if let Err(e) = p.play_track(&track) {
                             let _ = tx.send(BgEvent::PlayError(e));
                         }
+                    });
+                }
+                Effect::PrefetchTrack(track) => {
+                    let p = fx_player.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _ = p.resolve_stream_info(&track);
+                    });
+                }
+                Effect::FetchRadio(seed_id) => {
+                    let tx = fx_bg_tx.clone();
+                    tokio::spawn(async move {
+                        let url = format!("https://www.youtube.com/watch?v={seed_id}&list=RD{seed_id}");
+                        let res = search_tracks(&url, 15, None).await;
+                        let _ = tx.send(BgEvent::RadioLoaded { seed_id, result: res });
+                    });
+                }
+                Effect::FetchLyrics(track) => {
+                    let tx = fx_bg_tx.clone();
+                    tokio::spawn(async move {
+                        let res = fetch_lyrics(&track.artist, &track.title, track.duration).await;
+                        let _ = tx.send(BgEvent::LyricsLoaded {
+                            track_id: track.id,
+                            result: res,
+                        });
                     });
                 }
                 Effect::TogglePause => {
@@ -387,6 +412,7 @@ async fn run_tui(
                 MprisCommand::Next => BgEvent::MprisNext,
                 MprisCommand::Previous => BgEvent::MprisPrevious,
                 MprisCommand::Stop => BgEvent::MprisStop,
+                MprisCommand::Seek(secs) => BgEvent::MprisSeek(secs),
             };
             let _ = mpris_bg_tx.send(ev);
         }
@@ -424,10 +450,11 @@ async fn run_tui(
             _ = sig_hup.recv() => break,
             _ = render_tick.tick() => {
                 app.tick = app.tick.wrapping_add(1);
+                let effective_idle = app.state.idle && (app.current_track.is_none() || app.was_playing);
                 mpris.update(
                     app.current_track.as_ref(),
                     app.state.paused,
-                    app.state.idle,
+                    effective_idle,
                     app.state.position,
                     app.state.duration,
                 ).await;

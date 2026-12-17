@@ -1,6 +1,7 @@
 use crate::cache::CacheManager;
 use crate::model::Track;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -219,6 +220,44 @@ pub struct MpvController {
     inner: Mutex<MpvInner>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamInfo {
+    pub url: String,
+    pub user_agent: Option<String>,
+    pub headers: Vec<String>,
+}
+
+pub fn parse_ytdlp_stream_json(stdout: &str) -> Result<StreamInfo, String> {
+    let val: Value = serde_json::from_str(stdout.trim())
+        .map_err(|e| format!("Invalid yt-dlp JSON: {e}"))?;
+    let url = val
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| "yt-dlp returned no playable stream URL".to_string())?;
+
+    let mut user_agent = None;
+    let mut headers = Vec::new();
+    if let Some(obj) = val.get("http_headers").and_then(Value::as_object) {
+        for (k, v) in obj {
+            if let Some(vs) = v.as_str() {
+                if k.eq_ignore_ascii_case("user-agent") {
+                    user_agent = Some(vs.to_string());
+                } else {
+                    headers.push(format!("{k}: {vs}"));
+                }
+            }
+        }
+    }
+    Ok(StreamInfo {
+        url,
+        user_agent,
+        headers,
+    })
+}
+
 impl MpvController {
     pub fn new(
         cache: CacheManager,
@@ -390,40 +429,81 @@ impl MpvController {
         None
     }
 
-    pub fn resolve_stream_url(&self, track: &Track) -> String {
+    pub fn resolve_stream_info(&self, track: &Track) -> Result<StreamInfo, String> {
         if let Some(cached) = self.cache.get_stream_url(&track.id) {
-            return cached;
-        }
-        let out = Command::new("yt-dlp")
-            .args(["-f", "bestaudio/best", "-g", "--no-warnings", "--no-cache-dir", &track.url])
-            .output();
-        if let Ok(out) = out {
-            if out.status.success() {
-                if let Some(first_line) = String::from_utf8_lossy(&out.stdout)
-                    .lines()
-                    .find(|l| !l.trim().is_empty())
-                {
-                    let stream = first_line.trim().to_string();
-                    self.cache
-                        .put_stream_url(&track.id, stream.clone(), Duration::from_secs(3600));
-                    return stream;
-                }
+            if let Ok(info) = serde_json::from_str::<StreamInfo>(&cached) {
+                return Ok(info);
+            }
+            if cached.starts_with("http") {
+                return Ok(StreamInfo {
+                    url: cached,
+                    user_agent: None,
+                    headers: Vec::new(),
+                });
             }
         }
-        track.url.clone()
+        let out = Command::new("yt-dlp")
+            .args([
+                "-f",
+                "bestaudio/best",
+                "--dump-single-json",
+                "--no-playlist",
+                "--no-warnings",
+                "--no-cache-dir",
+                &track.url,
+            ])
+            .output()
+            .map_err(|e| format!("Failed to run yt-dlp: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let msg = err
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("yt-dlp failed to resolve stream");
+            return Err(msg.trim().to_string());
+        }
+        let info = parse_ytdlp_stream_json(&String::from_utf8_lossy(&out.stdout))?;
+        if let Ok(serialized) = serde_json::to_string(&info) {
+            self.cache
+                .put_stream_url(&track.id, serialized, Duration::from_secs(3600));
+        }
+        Ok(info)
+    }
+
+    pub fn resolve_stream_url(&self, track: &Track) -> String {
+        self.resolve_stream_info(track)
+            .map(|i| i.url)
+            .unwrap_or_else(|_| track.url.clone())
     }
 
     pub fn play_track(&self, track: &Track) -> Result<(), String> {
         self.start()?;
-        let stream_url = self.resolve_stream_url(track);
+        let info = self.resolve_stream_info(track)?;
+        if let Some(ua) = info.user_agent {
+            self.command(&[json!("set_property"), json!("user-agent"), json!(ua)]);
+        }
+        if !info.headers.is_empty() {
+            self.command(&[
+                json!("set_property"),
+                json!("http-header-fields"),
+                json!(info.headers),
+            ]);
+        }
         self.command(&[
             json!("set_property"),
             json!("force-media-title"),
             json!(format!("{} - {}", track.artist, track.title)),
         ]);
-        self.command(&[json!("loadfile"), json!(stream_url), json!("replace")]);
+        self.command(&[json!("loadfile"), json!(info.url), json!("replace")])
+            .ok_or_else(|| "mpv IPC failed to load stream".to_string())?;
         self.command(&[json!("set_property"), json!("pause"), json!(false)]);
         Ok(())
+    }
+
+    pub fn play_track_fresh(&self, track: &Track) -> Result<(), String> {
+        self.cache.invalidate_stream_url(&track.id);
+        self.play_track(track)
     }
 
     pub fn toggle_pause(&self) {
@@ -537,5 +617,31 @@ impl MpvController {
             muted: final_muted,
             system_synced: sys_synced,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ytdlp_stream_json_with_headers() {
+        let raw = r#"{
+            "url": "https://rr1.googlevideo.com/videoplayback?id=123",
+            "http_headers": {
+                "User-Agent": "Mozilla/5.0 Test",
+                "Accept": "*/*"
+            }
+        }"#;
+        let info = parse_ytdlp_stream_json(raw).expect("valid json");
+        assert_eq!(info.url, "https://rr1.googlevideo.com/videoplayback?id=123");
+        assert_eq!(info.user_agent.as_deref(), Some("Mozilla/5.0 Test"));
+        assert_eq!(info.headers, vec!["Accept: */*".to_string()]);
+    }
+
+    #[test]
+    fn rejects_ytdlp_json_without_url() {
+        let err = parse_ytdlp_stream_json(r#"{"title":"No URL"}"#).unwrap_err();
+        assert!(err.contains("no playable stream URL"));
     }
 }

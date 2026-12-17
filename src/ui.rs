@@ -1,4 +1,5 @@
 use crate::app::{App, HomeRow, HomeRowKind, PlaylistFocus, PromptMode, View};
+use crate::lyrics::{active_lyric_index, LyricsData};
 use crate::model::{format_time, mix_subtitle, pad_right, sanitize_text, truncate, Track, QUICK_MIXES};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -81,6 +82,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         View::Tracks => render_tracks(frame, app, chunks[2]),
         View::Playlists => render_playlists(frame, app, chunks[2]),
         View::Queue => render_queue(frame, app, chunks[2]),
+        View::Lyrics => render_lyrics(frame, app, chunks[2]),
     }
 
     render_now_playing(frame, app, chunks[3]);
@@ -209,6 +211,16 @@ fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
             ("Tab", "pane"),
             ("a", "add"),
             ("Q", "queue"),
+            ("H", "home"),
+            ("q", "quit"),
+        ],
+        View::Lyrics => vec![
+            ("?", "help"),
+            ("Space", "pause"),
+            ("n/p", "next/prev"),
+            ("←/→", "seek"),
+            ("A", "radio"),
+            ("L", "close"),
             ("H", "home"),
             ("q", "quit"),
         ],
@@ -353,6 +365,81 @@ fn render_search_box(frame: &mut Frame, app: &App, area: Rect) {
         Paragraph::new(truncate(&prompt, inner.width as usize)).style(style),
         inner,
     );
+}
+
+fn render_lyrics(frame: &mut Frame, app: &App, area: Rect) {
+    let title = match &app.current_track {
+        Some(t) => format!(
+            "Lyrics · {} — {}",
+            truncate(&t.title, 28),
+            truncate(&t.artist, 20)
+        ),
+        None => "Lyrics".to_string(),
+    };
+    let block = box_block(title, true);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width < 10 {
+        return;
+    }
+
+    let mut lines: Vec<Line> = Vec::new();
+    if app.current_track.is_none() {
+        lines.push(Line::from(Span::styled(
+            "  Play a track to load synced lyrics.",
+            Style::default().add_modifier(Modifier::DIM),
+        )));
+    } else if app.lyrics_loading {
+        lines.push(Line::from(Span::styled(
+            "  Fetching lyrics...",
+            Style::default().add_modifier(Modifier::DIM),
+        )));
+    } else if let Some(err) = &app.lyrics_error {
+        lines.push(Line::from(Span::styled(
+            format!("  {err}"),
+            Style::default().add_modifier(Modifier::DIM),
+        )));
+    } else {
+        match &app.lyrics_data {
+            Some(LyricsData::Synced(items)) => {
+                let active = active_lyric_index(items, app.state.position);
+                let h = inner.height as usize;
+                let center = active.unwrap_or(0);
+                let start = center.saturating_sub(h / 2);
+                let end = (start + h).min(items.len());
+                for (i, item) in items[start..end].iter().enumerate() {
+                    let real_idx = start + i;
+                    let is_cur = active == Some(real_idx);
+                    let text = if item.text.is_empty() { "♪" } else { &item.text };
+                    let prefix = if is_cur { "▸ " } else { "  " };
+                    let style = if is_cur {
+                        Style::default().add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().add_modifier(Modifier::DIM)
+                    };
+                    lines.push(Line::from(Span::styled(
+                        truncate(&format!("{prefix}{text}"), inner.width as usize),
+                        style,
+                    )));
+                }
+            }
+            Some(LyricsData::Plain(items)) => {
+                for item in items.iter().take(inner.height as usize) {
+                    lines.push(Line::from(Span::raw(truncate(
+                        &format!("  {item}"),
+                        inner.width as usize,
+                    ))));
+                }
+            }
+            Some(LyricsData::NotFound) | None => {
+                lines.push(Line::from(Span::styled(
+                    "  No lyrics found for this track.",
+                    Style::default().add_modifier(Modifier::DIM),
+                )));
+            }
+        }
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn render_home(frame: &mut Frame, app: &mut App, area: Rect) {

@@ -80,6 +80,12 @@ impl CacheManager {
         }
     }
 
+    pub fn invalidate_stream_url(&self, video_id: &str) {
+        if let Ok(mut guard) = self.inner.stream_urls.lock() {
+            guard.remove(video_id);
+        }
+    }
+
     pub fn stream_cache_len(&self) -> usize {
         self.inner
             .stream_urls

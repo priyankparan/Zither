@@ -1,5 +1,6 @@
 pub mod app;
 pub mod cache;
+pub mod lyrics;
 pub mod model;
 pub mod mpris;
 pub mod player;

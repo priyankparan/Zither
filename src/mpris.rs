@@ -11,6 +11,7 @@ pub enum MprisCommand {
     Next,
     Previous,
     Stop,
+    Seek(i64),
 }
 
 #[derive(Clone, Default)]
@@ -109,6 +110,10 @@ impl MprisPlayer {
         let _ = self.tx.send(MprisCommand::Stop);
     }
 
+    fn seek(&self, offset: i64) {
+        let _ = self.tx.send(MprisCommand::Seek(offset / 1_000_000));
+    }
+
     #[zbus(property)]
     fn playback_status(&self) -> String {
         self.snapshot
@@ -180,7 +185,7 @@ impl MprisPlayer {
 
     #[zbus(property)]
     fn can_seek(&self) -> bool {
-        false
+        true
     }
 
     #[zbus(property)]
@@ -214,8 +219,11 @@ fn build_metadata_map(snap: &MprisSnapshot) -> HashMap<String, OwnedValue> {
     if let Ok(v) = OwnedValue::try_from(Value::from(vec![track.artist.clone()])) {
         map.insert("xesam:artist".to_string(), v);
     }
-    if let Ok(v) = OwnedValue::try_from(Value::from(track.url.clone())) {
-        map.insert("xesam:url".to_string(), v);
+    if !track.id.is_empty() {
+        let art_url = format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", track.id);
+        if let Ok(v) = OwnedValue::try_from(Value::from(art_url)) {
+            map.insert("mpris:artUrl".to_string(), v);
+        }
     }
     let dur = if snap.duration_s > 0.0 {
         snap.duration_s
@@ -315,5 +323,31 @@ impl MprisService {
         if let Some(conn) = self.conn {
             let _ = conn.release_name("org.mpris.MediaPlayer2.zither").await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metadata_includes_art_url_and_omits_youtube_xesam_url() {
+        let snap = MprisSnapshot {
+            status: "Playing".to_string(),
+            position_us: 0,
+            track: Some(Track {
+                id: "kXYiU_JCYtU".to_string(),
+                title: "Numb".to_string(),
+                artist: "Linkin Park".to_string(),
+                url: "https://www.youtube.com/watch?v=kXYiU_JCYtU".to_string(),
+                duration: Some(188),
+            }),
+            duration_s: 188.0,
+        };
+        let map = build_metadata_map(&snap);
+        assert!(map.contains_key("xesam:title"));
+        assert!(map.contains_key("xesam:artist"));
+        assert!(map.contains_key("mpris:artUrl"));
+        assert!(!map.contains_key("xesam:url"));
     }
 }
