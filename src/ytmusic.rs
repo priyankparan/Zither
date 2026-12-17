@@ -802,7 +802,7 @@ impl YTMusicClient {
 
     pub async fn run_cli_oauth(&self) -> Result<(), String> {
         if self.store.load_client_credentials().is_none() {
-            println!("YouTube Music OAuth setup (Google Cloud 'TVs and Limited Input devices' client)");
+            println!("YouTube Music OAuth setup (Google Cloud 'Desktop app' or 'TVs and Limited Input' client)");
             let stdin = io::stdin();
             let mut lines = stdin.lock().lines();
             print!("Client ID: ");
@@ -826,7 +826,22 @@ impl YTMusicClient {
             self.store.save_client_credentials(&cid, &csec)?;
         }
 
-        let info = self.begin_browser_oauth().await?;
+        let info = match self.begin_browser_oauth().await {
+            Ok(i) => i,
+            Err(err) => {
+                let lower = err.to_lowercase();
+                if lower.contains("unauthorized_client")
+                    || lower.contains("not enabled")
+                    || lower.contains("invalid")
+                {
+                    println!("Using Desktop Loopback OAuth — opening browser...");
+                    self.run_loopback_oauth().await?;
+                    println!("YouTube Music connected!");
+                    return Ok(());
+                }
+                return Err(err);
+            }
+        };
         if info.browser_opened {
             println!("Browser opened for Google OAuth authorization.");
         } else {
