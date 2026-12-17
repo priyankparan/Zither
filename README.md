@@ -3,7 +3,7 @@
 Lightweight, ad-free monochrome terminal YouTube Music player written in Rust (`ratatui` + `tokio`), backed by YouTube Music InnerTube (`WEB_REMIX`), `yt-dlp`, `mpv`, and native MPRIS2 metadata for Last.fm (Pano Scrobbler) and Wayland shells.
 
 ## Features
-- **Fast Monochrome TUI (`ratatui` + `crossterm`)** — sub-millisecond rendering, inherits your terminal's color palette, includes clickable **`[ ? Help ]`** header button
+- **Fast Monochrome TUI (`ratatui` + `crossterm`)** — sub-millisecond rendering, ~9.7 MiB RSS (`~72.6 MiB` total with `mpv`), inherits your terminal's color palette, includes clickable **`[ ? Help ]`** header button
 - **YouTube Music-Focused Search** — queries YouTube Music Songs directly via InnerTube `WEB_REMIX` (even without OAuth), with `yt-dlp` fallback
 - **Native YouTube Music Browser OAuth & Two-Way Sync** — opens your browser automatically via Google Device OAuth and syncs Liked Songs, History, and Playlists
 - **Endless Auto-Radio (`A`) & Next-Track Pre-fetch** — pre-resolves the upcoming track in the background and automatically loads YouTube Music `RD` radio mixes when the queue ends

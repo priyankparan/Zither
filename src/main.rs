@@ -38,6 +38,13 @@ mod tokio_util_cancel {
     }
 }
 
+fn has_bin_in_path(bin: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| dir.join(bin).is_file())
+}
+
 fn restore_terminal_best_effort() {
     let _ = disable_raw_mode();
     let mut stdout = io::stdout();
@@ -134,6 +141,8 @@ async fn run_tui(
             .unwrap_or_else(|e| Err(e.to_string()))
     } {
         app.status_msg = format!("{err} (browse/search only)");
+    } else if !has_bin_in_path("yt-dlp") {
+        app.status_msg = "Missing yt-dlp in PATH — install yt-dlp for audio playback".to_string();
     }
 
     let mpris = MprisService::start(mpris_tx).await;
