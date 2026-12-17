@@ -72,6 +72,7 @@ pub enum Effect {
     SetVolume(i32),
     AddVolume(i32),
     ToggleMute,
+    SetNormalize(bool),
     StartOAuth,
     CancelOAuth,
     CheckOAuthNow(String),
@@ -140,6 +141,7 @@ pub struct App {
     pub repeat: bool,
     pub radio: bool,
     pub radio_loading: bool,
+    pub normalize: bool,
 
     pub lyrics_track_id: Option<String>,
     pub lyrics_data: Option<LyricsData>,
@@ -176,6 +178,8 @@ pub struct App {
     pub show_help: bool,
     pub help_scroll: usize,
     pub help_btn_bounds: Option<Rect>,
+    pub list_bounds: Option<Rect>,
+    pub progress_bounds: Option<Rect>,
 
     pub searching: bool,
     pub status_msg: String,
@@ -208,6 +212,7 @@ impl App {
             repeat: false,
             radio: true,
             radio_loading: false,
+            normalize: false,
             lyrics_track_id: None,
             lyrics_data: None,
             lyrics_loading: false,
@@ -239,6 +244,8 @@ impl App {
             show_help: false,
             help_scroll: 0,
             help_btn_bounds: None,
+            list_bounds: None,
+            progress_bounds: None,
             searching: false,
             status_msg: "Ready — press / to search or ? for help".to_string(),
             state: PlaybackState::default(),
@@ -918,11 +925,58 @@ impl App {
     }
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> bool {
-        if let MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left) =
-            mouse.kind
-        {
-            // Only toggle on button press (`Down`) so press+release doesn't double-toggle.
-            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+        match mouse.kind {
+            MouseEventKind::ScrollDown => {
+                if self.show_help {
+                    self.help_scroll = self.help_scroll.saturating_add(2);
+                } else {
+                    match self.view {
+                        View::Home => self.move_home_selection(1),
+                        View::Tracks if !self.tracks.is_empty() => {
+                            self.selected = (self.selected + 1).min(self.tracks.len() - 1);
+                        }
+                        View::Queue if !self.queue.is_empty() => {
+                            self.queue_idx = (self.queue_idx + 1).min(self.queue.len() - 1);
+                        }
+                        View::Playlists => {
+                            let playlists = self.store.playlists();
+                            if !playlists.is_empty() {
+                                if self.playlist_focus == PlaylistFocus::List {
+                                    self.playlist_idx = (self.playlist_idx + 1).min(playlists.len() - 1);
+                                    self.playlist_track_idx = 0;
+                                } else if let Some(pl) = self.current_playlist() {
+                                    if !pl.tracks.is_empty() {
+                                        self.playlist_track_idx =
+                                            (self.playlist_track_idx + 1).min(pl.tracks.len() - 1);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            MouseEventKind::ScrollUp => {
+                if self.show_help {
+                    self.help_scroll = self.help_scroll.saturating_sub(2);
+                } else {
+                    match self.view {
+                        View::Home => self.move_home_selection(-1),
+                        View::Tracks => self.selected = self.selected.saturating_sub(1),
+                        View::Queue => self.queue_idx = self.queue_idx.saturating_sub(1),
+                        View::Playlists => {
+                            if self.playlist_focus == PlaylistFocus::List {
+                                self.playlist_idx = self.playlist_idx.saturating_sub(1);
+                                self.playlist_track_idx = 0;
+                            } else {
+                                self.playlist_track_idx = self.playlist_track_idx.saturating_sub(1);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
                 if let Some(bounds) = self.help_btn_bounds {
                     if mouse.row == bounds.y
                         && mouse.column >= bounds.x
@@ -934,9 +988,79 @@ impl App {
                             self.help_scroll = 0;
                             self.show_help = true;
                         }
+                        return true;
+                    }
+                }
+                if self.show_help {
+                    self.show_help = false;
+                    return true;
+                }
+                if let Some(pb) = self.progress_bounds {
+                    if mouse.row == pb.y
+                        && mouse.column >= pb.x
+                        && mouse.column < pb.x.saturating_add(pb.width)
+                        && self.state.duration > 0.0
+                    {
+                        let ratio = (mouse.column - pb.x) as f64 / (pb.width.max(1) as f64);
+                        let target = (ratio * self.state.duration).clamp(0.0, self.state.duration);
+                        let delta = (target - self.state.position).round() as i64;
+                        self.emit(Effect::Seek(delta));
+                        return true;
+                    }
+                }
+                if let Some(lb) = self.list_bounds {
+                    if lb.height >= 3
+                        && mouse.column > lb.x
+                        && mouse.column < lb.x.saturating_add(lb.width).saturating_sub(1)
+                        && mouse.row > lb.y
+                        && mouse.row < lb.y.saturating_add(lb.height).saturating_sub(1)
+                    {
+                        let row_off = (mouse.row - (lb.y + 1)) as usize;
+                        match self.view {
+                            View::Tracks => {
+                                let idx = self.scroll + row_off;
+                                if idx < self.tracks.len() {
+                                    if self.selected == idx {
+                                        self.play_from_tracks(idx);
+                                    } else {
+                                        self.selected = idx;
+                                    }
+                                }
+                            }
+                            View::Queue => {
+                                let idx = self.queue_scroll + row_off;
+                                if idx < self.queue.len() {
+                                    if self.queue_idx == idx {
+                                        self.play_index(idx);
+                                    } else {
+                                        self.queue_idx = idx;
+                                    }
+                                }
+                            }
+                            View::Home => {
+                                let idx = self.scroll + row_off;
+                                let rows = self.home_rows();
+                                if let Some(row) = rows.get(idx).cloned() {
+                                    if row.kind != HomeRowKind::Header {
+                                        if self.selected == idx {
+                                            if row.kind == HomeRowKind::Mix {
+                                                self.query = row.mix_query.clone();
+                                                self.start_search(&row.mix_query);
+                                            } else if let Some(track) = row.track {
+                                                self.play_from_home(track);
+                                            }
+                                        } else {
+                                            self.selected = idx;
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
+            _ => {}
         }
         true
     }
@@ -1312,6 +1436,14 @@ impl App {
             KeyCode::Char('A') => {
                 self.radio = !self.radio;
                 self.status_msg = format!("Auto-Radio: {}", if self.radio { "ON" } else { "OFF" });
+            }
+            KeyCode::Char('N') => {
+                self.normalize = !self.normalize;
+                self.emit(Effect::SetNormalize(self.normalize));
+                self.status_msg = format!(
+                    "Loudness normalization: {}",
+                    if self.normalize { "ON" } else { "OFF" }
+                );
             }
             KeyCode::Tab => {
                 if self.view == View::Playlists {

@@ -210,6 +210,10 @@ async fn run_tui(
                         let _ = tx.send(BgEvent::MuteUpdated(m));
                     });
                 }
+                Effect::SetNormalize(enabled) => {
+                    let p = fx_player.clone();
+                    tokio::task::spawn_blocking(move || p.set_normalize(enabled));
+                }
                 Effect::CancelOAuth => {
                     if let Ok(g) = fx_cancel.lock() {
                         g.cancel();

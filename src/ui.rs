@@ -77,6 +77,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     render_header(frame, app, chunks[0]);
     render_search_box(frame, app, chunks[1]);
 
+    app.list_bounds = Some(chunks[2]);
     match app.view {
         View::Home => render_home(frame, app, chunks[2]),
         View::Tracks => render_tracks(frame, app, chunks[2]),
@@ -277,6 +278,12 @@ fn render_header(frame: &mut Frame, app: &mut App, area: Rect) {
     }
     if app.repeat {
         flags.push("REP");
+    }
+    if app.radio {
+        flags.push("RADIO");
+    }
+    if app.normalize {
+        flags.push("NORM");
     }
     if app.state.muted {
         flags.push("MUTE");
@@ -1085,7 +1092,7 @@ fn format_track_line(
     )
 }
 
-fn render_now_playing(frame: &mut Frame, app: &App, area: Rect) {
+fn render_now_playing(frame: &mut Frame, app: &mut App, area: Rect) {
     let title = if app.volume_mode {
         "Now Playing · Volume"
     } else {
@@ -1097,6 +1104,7 @@ fn render_now_playing(frame: &mut Frame, app: &App, area: Rect) {
     );
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    app.progress_bounds = None;
 
     let iw = inner.width.saturating_sub(2) as usize;
     let vol_s = format_volume_slider(
@@ -1141,6 +1149,10 @@ fn render_now_playing(frame: &mut Frame, app: &App, area: Rect) {
         };
         let filled = ((bar_w as f64) * ratio) as usize;
         let bar = format!("{}{}", "━".repeat(filled), "─".repeat(bar_w - filled));
+        if inner.height >= 2 && bar_w > 0 {
+            let bar_x = inner.x + (format!(" {pos_s} ").chars().count() as u16);
+            app.progress_bounds = Some(Rect::new(bar_x, inner.y + 1, bar_w as u16, 1));
+        }
         let prog_prefix = format!(" {pos_s} {bar} {dur_s}");
         let max_prog = iw.saturating_sub(vol_len + 2);
         let clipped_prog = truncate(&prog_prefix, max_prog);
@@ -1527,6 +1539,9 @@ fn render_help_modal(frame: &mut Frame, app: &mut App, area: Rect) {
         ("m", "Toggle mute / unmute (system-synced)"),
         ("+ / -", "Volume +5% / -5% (system-synced)"),
         ("r / l", "Toggle Shuffle / Repeat"),
+        ("A / N", "Toggle Auto-Radio / Loudness Normalization"),
+        ("L", "Toggle Live Synced Lyrics view"),
+        ("Mouse", "Scroll lists · Click select/play · Click bar seek"),
         ("SECTION", "YouTube Music Sync"),
         ("O", "YouTube Music browser OAuth & status"),
         ("y", "Sync Liked Songs, History & Playlists"),

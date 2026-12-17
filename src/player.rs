@@ -210,6 +210,7 @@ struct MpvInner {
     proc: Option<Child>,
     volume: u8,
     muted: bool,
+    normalize: bool,
     last_sys_poll: Option<Instant>,
 }
 
@@ -275,6 +276,7 @@ impl MpvController {
                 proc: None,
                 volume: 70,
                 muted: false,
+                normalize: false,
                 last_sys_poll: None,
             }),
         };
@@ -333,11 +335,16 @@ impl MpvController {
         if self.socket_path.exists() {
             let _ = std::fs::remove_file(&self.socket_path);
         }
-        let (vol, muted) = {
+        let (vol, muted, normalize) = {
             let g = self.inner.lock().map_err(|_| "Player lock poisoned".to_string())?;
-            (g.volume, g.muted)
+            (g.volume, g.muted, g.normalize)
         };
         let sock_str = self.socket_path.to_string_lossy().to_string();
+        let af_arg = if normalize {
+            "--af=dynaudnorm=f=150:g=15"
+        } else {
+            "--af="
+        };
         let child = Command::new("mpv")
             .args([
                 "--no-video",
@@ -347,6 +354,7 @@ impl MpvController {
                 "--really-quiet",
                 "--cache=yes",
                 "--demuxer-max-bytes=16M",
+                af_arg,
                 &format!("--volume={vol}"),
                 &format!("--mute={}", if muted { "yes" } else { "no" }),
                 &format!("--input-ipc-server={sock_str}"),
@@ -508,6 +516,14 @@ impl MpvController {
 
     pub fn toggle_pause(&self) {
         self.command(&[json!("cycle"), json!("pause")]);
+    }
+
+    pub fn set_normalize(&self, enabled: bool) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.normalize = enabled;
+        }
+        let filter = if enabled { "dynaudnorm=f=150:g=15" } else { "" };
+        self.command(&[json!("set_property"), json!("af"), json!(filter)]);
     }
 
     pub fn seek(&self, seconds: i64) {
