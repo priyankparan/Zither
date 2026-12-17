@@ -1,40 +1,59 @@
 # Zither
 
-Lightweight, ad-free monochrome terminal YouTube Music player written in Rust (`ratatui` + `tokio`), backed by native Innertube sync, `yt-dlp`, `mpv`, and native MPRIS2 metadata for Last.fm (Pano Scrobbler) and Wayland shells.
+Lightweight, ad-free monochrome terminal YouTube Music player written in Rust (`ratatui` + `tokio`), backed by YouTube Music InnerTube (`WEB_REMIX`), `yt-dlp`, `mpv`, and native MPRIS2 metadata for Last.fm (Pano Scrobbler) and Wayland shells.
 
 ## Features
 - **Fast Monochrome TUI (`ratatui` + `crossterm`)** — sub-millisecond rendering, inherits your terminal's color palette, includes clickable **`[ ? Help ]`** header button
+- **YouTube Music-Focused Search** — queries YouTube Music Songs directly via InnerTube `WEB_REMIX` (even without OAuth), with `yt-dlp` fallback
 - **Native YouTube Music Browser OAuth & Two-Way Sync** — opens your browser automatically via Google Device OAuth and syncs Liked Songs, History, and Playlists
-- **Searchable Query History (`R` / `Ctrl+R`)** — live-filtered past queries, `↑`/`↓` inline recall inside Search, and `Ctrl+D` removal
-- **Track Queue Management (`Q`)** — view upcoming tracks, enqueue (`e`) or play next (`E`), reorder (`K`/`J` or `[`/`]`), remove (`d`), clear upcoming (`C`), and save as a playlist (`S`)
-- **Direct `yt-dlp` fallback & headless `mpv` IPC playback** — in-memory stream URL caching with strict teardown
-- **Two-way System Volume Sync** — interactive volume slider (`v`) & mute (`m`) synced with `wpctl`, `pactl`, or `amixer`
-- **Built-in MPRIS2 (`org.mpris.MediaPlayer2.zither`)** — pure-Rust D-Bus (`zbus`) metadata for scrobblers and desktop media widgets
-- **Clean Exit Cache Wipe** — automatically removes `$XDG_CACHE_HOME/zither`, temporary `/tmp/zither-*` sockets/files, and in-memory stream caches on quit, `Ctrl+C`, `SIGTERM`, `SIGHUP`, or panic, while preserving OAuth tokens, playlists, saved tracks, and history in `$XDG_DATA_HOME/zither`
+- **Endless Auto-Radio (`A`) & Next-Track Pre-fetch** — pre-resolves the upcoming track in the background and automatically loads YouTube Music `RD` radio mixes when the queue ends
+- **Live Synced Lyrics (`L`)** — fetches `.lrc` / plain lyrics from `lrclib.net` and highlights active lines synced to playback
+- **Loudness Normalization (`N`)** — live toggle for `mpv`'s `dynaudnorm` filter, persisted across restarts alongside Shuffle, Repeat, and Auto-Radio
+- **Full Mouse & Scroll Support** — scroll lists, click to select/play in Home/Tracks/Queue/Playlists, and click the progress bar to seek
+- **Searchable Query History (`R` / `Ctrl+R`) & Local Filter (`Ctrl+F`)** — live-filtered past queries, `↑`/`↓` inline recall, and instant in-list jump filtering
+- **Track Queue Management (`Q`)** — enqueue (`e`) or play next (`E`), reorder (`K`/`J` or `[`/`]`), remove (`d`), clear upcoming (`C`), and save as a playlist (`S`)
+- **Resilient `mpv` IPC Playback** — resolves `yt-dlp` stream headers, retries stale cached URLs once automatically, and syncs volume (`v` / `m`) with `wpctl`, `pactl`, or `amixer`
+- **Built-in MPRIS2 (`org.mpris.MediaPlayer2.zither`)** — pure-Rust D-Bus (`zbus`) metadata (`Title`, `Artist`, `artUrl`, `Seek`) for scrobblers and desktop media widgets
+- **Clean Exit Cache Wipe** — removes `$XDG_CACHE_HOME/zither`, temporary `/tmp/zither-*` sockets/files, and in-memory stream caches on exit while preserving user data & `settings.json` in `$XDG_DATA_HOME/zither`
 
 ## Requirements
-- Rust toolchain (`cargo`) to build from source (`./bin/zither` auto-builds release on first run)
+- Rust toolchain (`cargo`) to build from source
 - `yt-dlp`
 - `mpv`
 - Optional: `wpctl`, `pactl`, or `amixer` for system volume sync
 - Optional: D-Bus user session for MPRIS2
 
-## Run
+## Install & Run
+Build and install `zither` to `~/.local/bin/zither` plus a desktop entry (`zither.desktop`):
+```bash
+./install.sh
+```
+
+Or run directly from the repo:
 ```bash
 ./bin/zither
+```
+
+### CLI Usage
+```bash
+zither                 # Launch TUI
+zither <query|url>     # Launch and search or load a playlist immediately
+zither --search <q>    # Launch and search YouTube Music
+zither auth            # Run YouTube Music OAuth setup
 ```
 
 ### YouTube Music Sync Setup (Browser OAuth)
 1. Create a Google Cloud **OAuth Client ID** of type **TVs and Limited Input devices** with **YouTube Data API v3** enabled.
 2. Either set `ZITHER_YTMUSIC_CLIENT_ID` and `ZITHER_YTMUSIC_CLIENT_SECRET`, or enter them when prompted.
-3. Press `O` inside Zither (or run `./bin/zither auth`) to automatically open your browser and authorize your account.
+3. Press `O` inside Zither (or run `zither auth`) to automatically open your browser and authorize your account.
 
 ## Keybinds
 - `?` — Toggle Help overlay (or click `[ ? Help ]`)
 - `1`–`5` — Launch Quick Mixes from Home
 - `/` or `s` — Search YouTube Music or paste playlist URL (`↑`/`↓` recalls past queries)
+- `Ctrl+F` — Filter/jump within Tracks, Queue, or Playlists (`Ctrl+N` next match, `Esc` clear)
 - `R` or `Ctrl+R` — Open searchable query history modal
-- `H` / `t` / `Q` / `P` — Switch between Home, Tracks, Queue, and Playlists views (`Tab` toggles Tracks/Queue)
+- `H` / `t` / `Q` / `P` / `L` — Switch between Home, Tracks, Queue, Playlists, and Lyrics (`Tab` switches panes or toggles Tracks/Queue)
 - `j` / `k` or `↑` / `↓` — Move selection
 - `Enter` — Play track / activate playlist / launch Mix
 - `e` / `E` — Enqueue track at end / insert as Play Next
@@ -45,5 +64,5 @@ Lightweight, ad-free monochrome terminal YouTube Music player written in Rust (`
 - `O` / `y` — YouTube Music browser OAuth modal / sync now
 - `Space` / `n` / `p` / `←` / `→` — Play/Pause, Next, Previous, Seek ±5s
 - `v` / `m` / `+` / `-` — Interactive volume slider, Mute toggle, Volume ±5%
-- `r` / `l` — Toggle shuffle / repeat
+- `r` / `l` / `A` / `N` — Toggle Shuffle, Repeat, Auto-Radio, Loudness Normalization
 - `q` — Quit & clear all caches
