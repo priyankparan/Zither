@@ -1,6 +1,6 @@
 use crate::app::{App, HomeRow, HomeRowKind, PlaylistFocus, PromptMode, View};
 use crate::lyrics::{active_lyric_index, LyricsData};
-use crate::model::{format_time, mix_subtitle, pad_right, sanitize_text, truncate, Track, QUICK_MIXES};
+use crate::model::{format_time, pad_right, sanitize_text, truncate, Track};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -483,7 +483,7 @@ fn render_home(frame: &mut Frame, app: &mut App, area: Rect) {
                     Style::default().add_modifier(Modifier::BOLD | Modifier::DIM),
                 )));
             }
-            HomeRowKind::Mix => {
+            HomeRowKind::Playlist => {
                 let prefix = if is_sel { " ▸ " } else { "   " };
                 let style = if is_sel {
                     Style::default().add_modifier(Modifier::REVERSED)
@@ -491,7 +491,14 @@ fn render_home(frame: &mut Frame, app: &mut App, area: Rect) {
                     Style::default()
                 };
                 lines.push(Line::from(Span::styled(
-                    truncate(&format!("{prefix}{idx}. {}", sanitize_text(&row.label)), inner_w),
+                    truncate(
+                        &format!(
+                            "{prefix}♫ {} ({})",
+                            sanitize_text(&row.label),
+                            row.playlist_count
+                        ),
+                        inner_w,
+                    ),
                     style,
                 )));
             }
@@ -574,84 +581,88 @@ fn render_home_wide(frame: &mut Frame, app: &App, area: Rect, rows: &[HomeRow]) 
         );
     }
 
-    let mix_items: Vec<(usize, &HomeRow)> = rows
+    let pl_items: Vec<(usize, &HomeRow)> = rows
         .iter()
         .enumerate()
-        .filter(|(_, r)| r.kind == HomeRowKind::Mix)
+        .filter(|(_, r)| r.kind == HomeRowKind::Playlist)
         .collect();
-    let mix_focused = mix_items.iter().any(|(idx, _)| *idx == app.selected);
-    let mix_block = box_block("Quick Mixes".to_string(), mix_focused);
-    let mix_inner = mix_block.inner(left_rows[1]);
-    frame.render_widget(mix_block, left_rows[1]);
-    let two_line = (mix_inner.height as usize) >= mix_items.len() * 2;
-    let mw = mix_inner.width.saturating_sub(2) as usize;
-    let mut mix_lines = Vec::new();
-    for (num, (idx, row)) in mix_items.iter().enumerate() {
-        let is_sel = *idx == app.selected;
-        let prefix = if is_sel { " ▸ " } else { "   " };
-        let style = if is_sel {
-            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
-        } else {
-            Style::default().add_modifier(Modifier::BOLD)
-        };
-        mix_lines.push(Line::from(Span::styled(
-            truncate(&format!("{prefix}{}. {}", num + 1, row.label), mw + 1),
-            style,
+    let pl_focused = pl_items.iter().any(|(idx, _)| *idx == app.selected);
+    let pl_block = box_block(format!("Playlists ({})", pl_items.len()), pl_focused);
+    let pl_inner = pl_block.inner(left_rows[1]);
+    frame.render_widget(pl_block, left_rows[1]);
+    let mw = pl_inner.width.saturating_sub(2) as usize;
+    let mut pl_lines = Vec::new();
+    if pl_items.is_empty() {
+        pl_lines.push(Line::from(Span::styled(
+            format!(" {}", truncate("No playlists yet", mw)),
+            Style::default().add_modifier(Modifier::DIM),
         )));
-        if two_line {
-            let sub = mix_subtitle(&row.label);
-            let sub_text = if sub.is_empty() { &row.mix_query } else { sub };
-            mix_lines.push(Line::from(Span::styled(
-                truncate(&format!("      {sub_text}"), mw + 1),
-                Style::default().add_modifier(Modifier::DIM),
+        pl_lines.push(Line::from(Span::styled(
+            format!(" {}", truncate("Press P → c to create one", mw)),
+            Style::default().add_modifier(Modifier::DIM),
+        )));
+    } else {
+        for (idx, row) in pl_items.iter().take(pl_inner.height as usize) {
+            let is_sel = *idx == app.selected;
+            let prefix = if is_sel { " ▸ " } else { "   " };
+            let style = if is_sel {
+                Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            pl_lines.push(Line::from(Span::styled(
+                truncate(
+                    &format!("{prefix}♫ {} ({})", sanitize_text(&row.label), row.playlist_count),
+                    mw + 1,
+                ),
+                style,
             )));
         }
     }
-    frame.render_widget(Paragraph::new(mix_lines), mix_inner);
+    frame.render_widget(Paragraph::new(pl_lines), pl_inner);
 
-    let saved_count = app.store.saved().len();
-    let hist_count = app.store.history().len();
-    let saved_limit = saved_count.min(10);
-    let saved_start = 1 + QUICK_MIXES.len() + if saved_count > 0 { 1 } else { 0 };
-    let saved_items: Vec<(usize, &Track)> = (0..saved_limit)
-        .filter_map(|off| {
-            let idx = saved_start + off;
-            rows.get(idx).and_then(|r| r.track.as_ref().map(|t| (idx, t)))
-        })
+    let sug_items: Vec<(usize, &Track)> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.kind == HomeRowKind::Track && r.section == "suggestions")
+        .filter_map(|(idx, r)| r.track.as_ref().map(|t| (idx, t)))
+        .collect();
+    let lib_items: Vec<(usize, &Track)> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.kind == HomeRowKind::Track && (r.section == "history" || r.section == "saved"))
+        .filter_map(|(idx, r)| r.track.as_ref().map(|t| (idx, t)))
         .collect();
 
-    let hist_start = saved_start + saved_limit + if hist_count > 0 { 1 } else { 0 };
-    let hist_items: Vec<(usize, &Track)> = (0..hist_count.min(10))
-        .filter_map(|off| {
-            let idx = hist_start + off;
-            rows.get(idx).and_then(|r| r.track.as_ref().map(|t| (idx, t)))
-        })
-        .collect();
-
-    let saved_h = (right_area.height / 2).max(5);
+    let sug_h = (right_area.height / 2).max(5);
     let right_panes = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(saved_h), Constraint::Min(4)])
+        .constraints([Constraint::Length(sug_h), Constraint::Min(4)])
         .split(right_area);
 
+    let sug_empty = if app.suggestions_loading {
+        "Loading suggestions..."
+    } else {
+        "No suggestions yet"
+    };
     render_home_track_panel(
         frame,
         app,
         right_panes[0],
-        format!("★ Saved ({saved_count})"),
-        &saved_items,
-        "No saved tracks",
-        "Press b on a track to save it",
+        format!("✨ Suggestions ({})", sug_items.len()),
+        &sug_items,
+        sug_empty,
+        "Play a track or search (/) to generate suggestions",
         true,
     );
     render_home_track_panel(
         frame,
         app,
         right_panes[1],
-        format!("↻ Recent ({hist_count})"),
-        &hist_items,
-        "No recent tracks",
-        "Pick a mix or search to start listening",
+        format!("↻ History & Saved ({})", lib_items.len()),
+        &lib_items,
+        "No history or saved tracks yet",
+        "Press / to search or b to save a track",
         false,
     );
 }

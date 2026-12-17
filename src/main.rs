@@ -125,13 +125,21 @@ async fn run_tui(
     let (mpris_tx, mut mpris_rx) = mpsc::unbounded_channel::<MprisCommand>();
 
     let player = Arc::new(MpvController::new(cache.clone(), None, None));
-    let mut app = App::new(store.clone(), ytm.is_authenticated(), eff_tx);
+    let mut app = App::new(store.clone(), ytm.is_authenticated(), eff_tx.clone());
     if app.normalize {
         player.set_normalize(true);
     }
     if let Some(q) = initial_query {
         app.query = q.clone();
         app.start_search(&q);
+    } else if let Some(seed) = store
+        .history()
+        .into_iter()
+        .next()
+        .or_else(|| store.saved().into_iter().next())
+    {
+        app.suggestions_loading = true;
+        let _ = eff_tx.send(Effect::FetchSuggestions(seed.id));
     }
 
     if let Err(err) = {
@@ -207,6 +215,14 @@ async fn run_tui(
                             auto_play,
                             result: res,
                         });
+                    });
+                }
+                Effect::FetchSuggestions(seed_id) => {
+                    let tx = fx_bg_tx.clone();
+                    tokio::spawn(async move {
+                        let url = format!("https://www.youtube.com/watch?v={seed_id}&list=RD{seed_id}");
+                        let res = search_tracks(&url, 12, None).await;
+                        let _ = tx.send(BgEvent::SuggestionsLoaded(res));
                     });
                 }
                 Effect::FetchLyrics(track) => {

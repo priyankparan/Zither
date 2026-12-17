@@ -1,5 +1,5 @@
 use crate::lyrics::LyricsData;
-use crate::model::{Playlist, Track, QUICK_MIXES};
+use crate::model::{Playlist, Track};
 use crate::player::PlaybackState;
 use crate::store::{AppSettings, LibraryStore};
 use crate::ytmusic::DeviceCodeInfo;
@@ -47,7 +47,7 @@ pub enum PromptMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HomeRowKind {
     Header,
-    Mix,
+    Playlist,
     Track,
 }
 
@@ -55,7 +55,9 @@ pub enum HomeRowKind {
 pub struct HomeRow {
     pub kind: HomeRowKind,
     pub label: String,
-    pub mix_query: String,
+    pub section: &'static str,
+    pub playlist_name: String,
+    pub playlist_count: usize,
     pub track: Option<Track>,
 }
 
@@ -70,6 +72,7 @@ pub enum Effect {
         seed_id: String,
         auto_play: bool,
     },
+    FetchSuggestions(String),
     FetchLyrics(Track),
     TogglePause,
     Seek(i64),
@@ -124,6 +127,7 @@ pub enum BgEvent {
         auto_play: bool,
         result: Result<Vec<Track>, String>,
     },
+    SuggestionsLoaded(Result<Vec<Track>, String>),
     LyricsLoaded {
         track_id: String,
         result: Result<LyricsData, String>,
@@ -134,6 +138,8 @@ pub struct App {
     pub store: LibraryStore,
     pub view: View,
     pub tracks: Vec<Track>,
+    pub suggestions: Vec<Track>,
+    pub suggestions_loading: bool,
     pub queue: Vec<Track>,
     pub queue_idx: usize,
     pub queue_scroll: usize,
@@ -213,6 +219,8 @@ impl App {
             store,
             view: View::Home,
             tracks: Vec::new(),
+            suggestions: Vec::new(),
+            suggestions_loading: false,
             queue: Vec::new(),
             queue_idx: 0,
             queue_scroll: 0,
@@ -280,33 +288,65 @@ impl App {
     }
 
     pub fn home_rows(&self) -> Vec<HomeRow> {
-        let mut rows = vec![HomeRow {
-            kind: HomeRowKind::Header,
-            label: "Quick Mixes".to_string(),
-            mix_query: String::new(),
-            track: None,
-        }];
-        for (title, q) in QUICK_MIXES {
+        let mut rows = Vec::new();
+        if !self.suggestions.is_empty() {
             rows.push(HomeRow {
-                kind: HomeRowKind::Mix,
-                label: (*title).to_string(),
-                mix_query: (*q).to_string(),
+                kind: HomeRowKind::Header,
+                label: "Suggestions".to_string(),
+                section: "suggestions",
+                playlist_name: String::new(),
+                playlist_count: 0,
                 track: None,
             });
+            for t in self.suggestions.iter().take(12) {
+                rows.push(HomeRow {
+                    kind: HomeRowKind::Track,
+                    label: t.title.clone(),
+                    section: "suggestions",
+                    playlist_name: String::new(),
+                    playlist_count: 0,
+                    track: Some(t.clone()),
+                });
+            }
+        }
+        let playlists = self.store.playlists();
+        if !playlists.is_empty() {
+            rows.push(HomeRow {
+                kind: HomeRowKind::Header,
+                label: "Playlists".to_string(),
+                section: "playlists",
+                playlist_name: String::new(),
+                playlist_count: 0,
+                track: None,
+            });
+            for pl in playlists {
+                rows.push(HomeRow {
+                    kind: HomeRowKind::Playlist,
+                    label: pl.name.clone(),
+                    section: "playlists",
+                    playlist_name: pl.name,
+                    playlist_count: pl.tracks.len(),
+                    track: None,
+                });
+            }
         }
         let saved = self.store.saved();
         if !saved.is_empty() {
             rows.push(HomeRow {
                 kind: HomeRowKind::Header,
                 label: "Saved Tracks".to_string(),
-                mix_query: String::new(),
+                section: "saved",
+                playlist_name: String::new(),
+                playlist_count: 0,
                 track: None,
             });
             for t in saved.into_iter().take(10) {
                 rows.push(HomeRow {
                     kind: HomeRowKind::Track,
                     label: t.title.clone(),
-                    mix_query: String::new(),
+                    section: "saved",
+                    playlist_name: String::new(),
+                    playlist_count: 0,
                     track: Some(t),
                 });
             }
@@ -316,14 +356,18 @@ impl App {
             rows.push(HomeRow {
                 kind: HomeRowKind::Header,
                 label: "Recently Played".to_string(),
-                mix_query: String::new(),
+                section: "history",
+                playlist_name: String::new(),
+                playlist_count: 0,
                 track: None,
             });
             for t in history.into_iter().take(10) {
                 rows.push(HomeRow {
                     kind: HomeRowKind::Track,
                     label: t.title.clone(),
-                    mix_query: String::new(),
+                    section: "history",
+                    playlist_name: String::new(),
+                    playlist_count: 0,
                     track: Some(t),
                 });
             }
@@ -418,6 +462,10 @@ impl App {
                 seed_id: track.id.clone(),
                 auto_play: false,
             });
+        }
+        if self.suggestions.is_empty() && !self.suggestions_loading {
+            self.suggestions_loading = true;
+            self.emit(Effect::FetchSuggestions(track.id));
         }
     }
 
@@ -991,6 +1039,12 @@ impl App {
                     }
                 }
             }
+            BgEvent::SuggestionsLoaded(result) => {
+                self.suggestions_loading = false;
+                if let Ok(items) = result {
+                    self.suggestions = items;
+                }
+            }
             BgEvent::LyricsLoaded { track_id, result } => {
                 if self.lyrics_track_id.as_deref() == Some(&track_id) {
                     self.lyrics_loading = false;
@@ -1136,9 +1190,15 @@ impl App {
                                 if let Some(row) = rows.get(idx).cloned() {
                                     if row.kind != HomeRowKind::Header {
                                         if self.selected == idx {
-                                            if row.kind == HomeRowKind::Mix {
-                                                self.query = row.mix_query.clone();
-                                                self.start_search(&row.mix_query);
+                                            if row.kind == HomeRowKind::Playlist {
+                                                if let Some(pl) = self
+                                                    .store
+                                                    .playlists()
+                                                    .into_iter()
+                                                    .find(|p| p.name == row.playlist_name)
+                                                {
+                                                    self.activate_playlist(&pl, 0);
+                                                }
                                             } else if let Some(track) = row.track {
                                                 self.play_from_home(track);
                                             }
@@ -1934,9 +1994,15 @@ impl App {
                 View::Home => {
                     let rows = self.home_rows();
                     if let Some(row) = rows.get(self.selected).cloned() {
-                        if row.kind == HomeRowKind::Mix {
-                            self.query = row.mix_query.clone();
-                            self.start_search(&row.mix_query);
+                        if row.kind == HomeRowKind::Playlist {
+                            if let Some(pl) = self
+                                .store
+                                .playlists()
+                                .into_iter()
+                                .find(|p| p.name == row.playlist_name)
+                            {
+                                self.activate_playlist(&pl, 0);
+                            }
                         } else if let Some(track) = row.track {
                             self.play_from_home(track);
                         }
@@ -1976,13 +2042,6 @@ impl App {
             KeyCode::Left => self.emit(Effect::Seek(-5)),
             KeyCode::Char('+') | KeyCode::Char('=') => self.adjust_volume(5),
             KeyCode::Char('-') | KeyCode::Char('_') => self.adjust_volume(-5),
-            KeyCode::Char(c @ '1'..='5') if self.view == View::Home => {
-                let idx = (c as usize) - ('1' as usize);
-                if let Some((_, mix_query)) = QUICK_MIXES.get(idx) {
-                    self.query = (*mix_query).to_string();
-                    self.start_search(mix_query);
-                }
-            }
             KeyCode::Char('r') => {
                 self.shuffle = !self.shuffle;
                 self.save_settings();
