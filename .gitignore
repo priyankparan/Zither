@@ -1,7 +1,4 @@
-__pycache__/
-*.pyc
-*.pyo
-.pytest_cache/
+target/
 .DS_Store
 
 # AI Studio browser terminal preview (excluded from Git repo)

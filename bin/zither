@@ -1,12 +1,16 @@
-#!/usr/bin/env python3
-"""Launcher for Zither TUI."""
+#!/usr/bin/env sh
+set -eu
 
-from pathlib import Path
-import sys
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+export PATH="$HOME/.cargo/bin:$PATH"
+BIN="$ROOT/target/release/zither"
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+if [ ! -x "$BIN" ]; then
+  if ! command -v cargo >/dev/null 2>&1; then
+    echo "zither: cargo not found in PATH and release binary missing at $BIN" >&2
+    exit 1
+  fi
+  cargo build --release --manifest-path "$ROOT/Cargo.toml"
+fi
 
-from zither.app import main
-
-if __name__ == "__main__":
-    main()
+exec "$BIN" "$@"
