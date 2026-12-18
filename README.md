@@ -17,24 +17,78 @@ Lightweight, ad-free monochrome terminal YouTube Music player written in Rust (`
 - **Clean Exit Cache Wipe** — removes `$XDG_CACHE_HOME/zither`, temporary `/tmp/zither-*` sockets/files, and in-memory stream caches on exit while preserving user data & `settings.json` in `$XDG_DATA_HOME/zither`
 
 ## Requirements
-- Rust toolchain (`cargo`) to build from source
-- `yt-dlp`
-- `mpv`
-- Optional: `wpctl`, `pactl`, or `amixer` for system volume sync
-- Optional: D-Bus user session for MPRIS2
+Before installing Zither, you need:
+- **`yt-dlp`** and **`mpv`** (for streaming and audio playback)
+- **Rust (`cargo`)** (to build Zither from source)
+- **Optional:** `wpctl`, `pactl`, or `amixer` for system volume sync, and a D-Bus user session for MPRIS2 media controls
+
+### 1. Install system dependencies
+Pick your Linux distribution:
+
+**Arch / Manjaro / EndeavourOS:**
+```bash
+sudo pacman -S yt-dlp mpv git base-devel
+```
+
+**Ubuntu / Debian / Pop!_OS / Mint:**
+```bash
+sudo apt update && sudo apt install -y mpv yt-dlp git build-essential curl
+```
+*(Note: If your distro's `yt-dlp` package is outdated and playback fails, update it with `pipx install yt-dlp` or download the latest binary from the [yt-dlp releases](https://github.com/yt-dlp/yt-dlp/releases).)*
+
+**Fedora:**
+```bash
+sudo dnf install -y mpv yt-dlp git gcc
+```
+
+### 2. Install Rust (if you don't have `cargo` yet)
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+```
+Follow the on-screen prompt (press Enter for defaults), then reload your shell:
+```bash
+source "$HOME/.cargo/env"
+```
 
 ## Install & Run
-Build and install `zither` to `~/.local/bin/zither` plus a desktop entry (`zither.desktop`):
+
+### Option A: Clone and run the installer (recommended)
+This builds Zither, installs it to `~/.local/bin/zither`, and creates a desktop entry (`zither.desktop` for `kitty`):
 ```bash
+git clone https://github.com/priyankparan/Zither.git
+cd Zither
 ./install.sh
 ```
 
-Or run directly from the repo:
+Then launch Zither from any terminal:
 ```bash
-./bin/zither
+zither
 ```
 
-Uninstall with one command:
+> **Getting `zither: command not found`?**
+> Make sure `~/.local/bin` is in your `PATH` by adding this line to `~/.bashrc` or `~/.zshrc`, then restarting your terminal:
+> ```bash
+> export PATH="$HOME/.local/bin:$PATH"
+> ```
+
+### Option B: Install directly with Cargo
+If you already have Rust and system dependencies installed:
+```bash
+cargo install --git https://github.com/priyankparan/Zither.git
+```
+
+### Option C: Run from the cloned folder without installing
+```bash
+cargo run --release
+```
+
+### Updating & Uninstalling
+To update later (from inside the `Zither` folder):
+```bash
+git pull && ./install.sh
+```
+
+To uninstall:
 ```bash
 ./uninstall.sh          # keeps playlists/history/OAuth in ~/.local/share/zither
 ./uninstall.sh --purge  # removes everything including user data
