@@ -470,16 +470,29 @@ fn test_track_queue_enqueue_reorder_remove_and_render() {
     let t3 = Track::new("q3", "Third Song", "Artist C", "https://youtu.be/q3", Some(220));
     let t4 = Track::new("q4", "Fourth Song", "Artist D", "https://youtu.be/q4", Some(240));
 
-    // Populate search tracks and start playing t1
+    // Populate search tracks and start playing t1: only t1 is queued and Radio continuation is requested
     app.view = View::Tracks;
     app.tracks = vec![t1.clone(), t2.clone(), t3.clone()];
     app.selected = 0;
     app.handle_key(key(KeyCode::Enter));
     assert_eq!(app.current_index, Some(0));
-    assert_eq!(app.queue.len(), 3);
-    while rx.try_recv().is_ok() {}
+    assert_eq!(app.queue.len(), 1);
+    let mut saw_radio = false;
+    while let Ok(eff) = rx.try_recv() {
+        if let Effect::FetchRadio { seed_id, auto_play } = eff {
+            assert_eq!(seed_id, "q1");
+            assert!(!auto_play);
+            saw_radio = true;
+        }
+    }
+    assert!(saw_radio);
 
-    // Play Next (E) inserts t4 right after current_index (index 1) without mutating search results
+    // Enqueue t2 and t3, then Play Next (E) inserts t4 right after current_index (index 1) without mutating search results
+    app.selected = 1;
+    app.handle_key(key(KeyCode::Char('e')));
+    app.selected = 2;
+    app.handle_key(key(KeyCode::Char('e')));
+    assert_eq!(app.queue.len(), 3);
     app.tracks.push(t4.clone());
     app.selected = 3;
     app.handle_key(key(KeyCode::Char('E')));

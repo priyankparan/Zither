@@ -127,7 +127,10 @@ pub enum BgEvent {
         auto_play: bool,
         result: Result<Vec<Track>, String>,
     },
-    SuggestionsLoaded(Result<Vec<Track>, String>),
+    SuggestionsLoaded {
+        seed_id: String,
+        result: Result<Vec<Track>, String>,
+    },
     LyricsLoaded {
         track_id: String,
         result: Result<LyricsData, String>,
@@ -140,6 +143,7 @@ pub struct App {
     pub tracks: Vec<Track>,
     pub suggestions: Vec<Track>,
     pub suggestions_loading: bool,
+    pub suggestions_seed_id: Option<String>,
     pub queue: Vec<Track>,
     pub queue_idx: usize,
     pub queue_scroll: usize,
@@ -221,6 +225,7 @@ impl App {
             tracks: Vec::new(),
             suggestions: Vec::new(),
             suggestions_loading: false,
+            suggestions_seed_id: None,
             queue: Vec::new(),
             queue_idx: 0,
             queue_scroll: 0,
@@ -463,10 +468,18 @@ impl App {
                 auto_play: false,
             });
         }
-        if self.suggestions.is_empty() && !self.suggestions_loading {
-            self.suggestions_loading = true;
-            self.emit(Effect::FetchSuggestions(track.id));
+        self.request_suggestions(&track.id);
+    }
+
+    pub fn request_suggestions(&mut self, seed_id: &str) {
+        if self.suggestions_seed_id.as_deref() == Some(seed_id)
+            && (self.suggestions_loading || !self.suggestions.is_empty())
+        {
+            return;
         }
+        self.suggestions_seed_id = Some(seed_id.to_string());
+        self.suggestions_loading = true;
+        self.emit(Effect::FetchSuggestions(seed_id.to_string()));
     }
 
     pub fn request_lyrics(&mut self, track: &Track) {
@@ -501,11 +514,21 @@ impl App {
     }
 
     pub fn play_from_tracks(&mut self, idx: usize) {
-        if idx < self.tracks.len() {
-            self.queue = self.tracks.clone();
-            self.queue_idx = idx;
-            self.queue_scroll = 0;
-            self.play_index(idx);
+        if let Some(track) = self.tracks.get(idx).cloned() {
+            if self.active_playlist_name.is_some() {
+                self.queue = self.tracks.clone();
+                self.queue_idx = idx;
+                self.queue_scroll = 0;
+                self.play_index(idx);
+            } else {
+                // Playing from search results: queue only the chosen track so
+                // Radio ("Up Next") populates a unique continuation instead of
+                // stepping through the remaining search results.
+                self.queue = vec![track];
+                self.queue_idx = 0;
+                self.queue_scroll = 0;
+                self.play_index(0);
+            }
         }
     }
 
@@ -1039,10 +1062,13 @@ impl App {
                     }
                 }
             }
-            BgEvent::SuggestionsLoaded(result) => {
-                self.suggestions_loading = false;
-                if let Ok(items) = result {
-                    self.suggestions = items;
+            BgEvent::SuggestionsLoaded { seed_id, result } => {
+                if self.suggestions_seed_id.as_deref() == Some(&seed_id) {
+                    self.suggestions_loading = false;
+                    if let Ok(mut items) = result {
+                        items.retain(|t| t.id != seed_id);
+                        self.suggestions = items;
+                    }
                 }
             }
             BgEvent::LyricsLoaded { track_id, result } => {

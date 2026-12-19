@@ -138,8 +138,7 @@ async fn run_tui(
         .next()
         .or_else(|| store.saved().into_iter().next())
     {
-        app.suggestions_loading = true;
-        let _ = eff_tx.send(Effect::FetchSuggestions(seed.id));
+        app.request_suggestions(&seed.id);
     }
 
     if let Err(err) = {
@@ -222,7 +221,10 @@ async fn run_tui(
                     let tx = fx_bg_tx.clone();
                     tokio::spawn(async move {
                         let res = ytm_c.get_radio_tracks(&seed_id, 12).await;
-                        let _ = tx.send(BgEvent::SuggestionsLoaded(res));
+                        let _ = tx.send(BgEvent::SuggestionsLoaded {
+                            seed_id,
+                            result: res,
+                        });
                     });
                 }
                 Effect::FetchLyrics(track) => {

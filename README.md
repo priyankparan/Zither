@@ -6,7 +6,7 @@ Lightweight, ad-free monochrome terminal YouTube Music player written in Rust (`
 - **Fast Monochrome TUI (`ratatui` + `crossterm`)** — sub-millisecond rendering, ~9.7 MiB RSS (`~72.6 MiB` total with `mpv`), inherits your terminal's color palette, includes clickable **`[ ? Help ]`** header button
 - **YouTube Music-Focused Search** — queries YouTube Music Songs directly via InnerTube `WEB_REMIX` (even without OAuth), with `yt-dlp` fallback
 - **Native YouTube Music Browser OAuth & Two-Way Sync** — opens your browser automatically via Google Device OAuth and syncs Liked Songs, History, and Playlists
-- **Endless Auto-Radio (`A`) & Next-Track Pre-fetch** — pre-resolves the upcoming track in the background and automatically loads YouTube Music `RD` radio mixes when the queue ends
+- **Endless Auto-Radio (`A`) & Up Next Suggestions** — playing a song from search queues only that track and automatically loads YouTube Music `RD` radio continuations; **Suggestions** on Home refreshes to match the currently playing track's YouTube Music "Up Next" feed
 - **Live Synced Lyrics (`L`)** — fetches `.lrc` / plain lyrics from `lrclib.net` and highlights active lines synced to playback
 - **Loudness Normalization (`N`)** — live toggle for `mpv`'s `dynaudnorm` filter, persisted across restarts alongside Shuffle, Repeat, and Auto-Radio
 - **Full Mouse & Scroll Support** — scroll lists, click to select/play in Home/Tracks/Queue/Playlists, and click the progress bar to seek
