@@ -348,12 +348,14 @@ impl MpvController {
         let child = Command::new("mpv")
             .args([
                 "--no-video",
+                "--audio-display=no",
                 "--no-config",
                 "--load-scripts=no",
                 "--idle=yes",
                 "--really-quiet",
                 "--cache=yes",
-                "--demuxer-max-bytes=16M",
+                "--demuxer-max-bytes=2M",
+                "--demuxer-max-back-bytes=1M",
                 af_arg,
                 &format!("--volume={vol}"),
                 &format!("--mute={}", if muted { "yes" } else { "no" }),
