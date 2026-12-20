@@ -2,7 +2,6 @@ use crate::lyrics::LyricsData;
 use crate::model::{Playlist, Track};
 use crate::player::PlaybackState;
 use crate::store::{AppSettings, LibraryStore};
-use crate::ytmusic::DeviceCodeInfo;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use rand::Rng;
 use ratatui::layout::Rect;
@@ -40,8 +39,6 @@ pub enum PromptMode {
     CreatePlaylist,
     SaveQueue,
     AddNewPlaylist,
-    OAuthClientId,
-    OAuthClientSecret,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,19 +77,6 @@ pub enum Effect {
     AddVolume(i32),
     ToggleMute,
     SetNormalize(bool),
-    StartOAuth,
-    CancelOAuth,
-    CheckOAuthNow(String),
-    OpenUrl(String),
-    SyncYTMusic { quiet: bool },
-    PushLike { video_id: String, like: bool },
-    PushHistory { video_id: String },
-    RemoteCreatePlaylist { name: String, desc: String, tracks: Vec<Track> },
-    RemoteSyncSavedPlaylist { name: String, remote_id: Option<String>, tracks: Vec<Track> },
-    RemoteDeletePlaylist { remote_id: String },
-    RemoteAddToPlaylist { remote_id: String, video_ids: Vec<String> },
-    RemoteRemoveFromPlaylist { remote_id: String, video_id: String },
-    DisconnectOAuth,
 }
 
 /// Events delivered back into the main loop from background workers, mpv polling, or MPRIS.
@@ -108,14 +92,6 @@ pub enum BgEvent {
         muted: Option<bool>,
     },
     MuteUpdated(bool),
-    OAuthCodeReady(DeviceCodeInfo),
-    OAuthStatus(String),
-    OAuthError(String),
-    OAuthSuccess,
-    SyncFinished {
-        quiet: bool,
-        result: Result<String, String>,
-    },
     PlaybackTick(PlaybackState),
     MprisPlayPause,
     MprisNext,
@@ -173,14 +149,6 @@ pub struct App {
     pub add_picker_open: bool,
     pub add_picker_idx: usize,
 
-    pub oauth_authenticated: bool,
-    pub oauth_modal_open: bool,
-    pub oauth_info: Option<DeviceCodeInfo>,
-    pub oauth_status: String,
-    pub oauth_error: String,
-    oauth_temp_client_id: String,
-    pub syncing: bool,
-
     pub query: String,
     pub input_mode: bool,
     pub history_modal_open: bool,
@@ -215,7 +183,6 @@ pub struct App {
 impl App {
     pub fn new(
         store: LibraryStore,
-        oauth_authenticated: bool,
         effect_tx: mpsc::UnboundedSender<Effect>,
     ) -> Self {
         let settings = store.load_settings();
@@ -252,13 +219,6 @@ impl App {
             add_target: None,
             add_picker_open: false,
             add_picker_idx: 0,
-            oauth_authenticated,
-            oauth_modal_open: false,
-            oauth_info: None,
-            oauth_status: String::new(),
-            oauth_error: String::new(),
-            oauth_temp_client_id: String::new(),
-            syncing: false,
             query: String::new(),
             input_mode: false,
             history_modal_open: false,
@@ -445,11 +405,6 @@ impl App {
         self.loading_ticks = 0;
         self.status_msg = format!("Loading: {}", track.title);
         self.store.record_play(track.clone(), 25);
-        if self.oauth_authenticated {
-            self.emit(Effect::PushHistory {
-                video_id: track.id.clone(),
-            });
-        }
         self.emit(Effect::PlayTrack(track.clone()));
         if self.view == View::Lyrics {
             self.request_lyrics(&track);
@@ -782,38 +737,6 @@ impl App {
         .or_else(|| self.current_track.clone())
     }
 
-    fn start_ytm_sync(&mut self, quiet: bool) {
-        if self.syncing {
-            return;
-        }
-        if !self.oauth_authenticated {
-            self.start_browser_oauth();
-            return;
-        }
-        self.syncing = true;
-        if !quiet {
-            self.status_msg = "Syncing with YouTube Music...".to_string();
-        }
-        self.emit(Effect::SyncYTMusic { quiet });
-    }
-
-    fn start_browser_oauth(&mut self) {
-        self.emit(Effect::CancelOAuth);
-        self.oauth_error.clear();
-        self.oauth_info = None;
-        if self.store.load_client_credentials().is_none() {
-            self.oauth_modal_open = false;
-            self.prompt_mode = Some(PromptMode::OAuthClientId);
-            self.prompt_text.clear();
-            self.status_msg =
-                "Enter Google Cloud OAuth Client ID (TVs & Limited Input)".to_string();
-            return;
-        }
-        self.oauth_modal_open = true;
-        self.oauth_status = "Requesting Google OAuth device code...".to_string();
-        self.emit(Effect::StartOAuth);
-    }
-
     fn submit_prompt(&mut self) {
         let name = self.prompt_text.trim().to_string();
         let mode = self.prompt_mode.take();
@@ -822,14 +745,11 @@ impl App {
             return;
         };
         if name.is_empty() {
-            if matches!(mode, PromptMode::OAuthClientId | PromptMode::OAuthClientSecret) {
-                self.oauth_temp_client_id.clear();
-            }
             return;
         }
         match mode {
             PromptMode::CreatePlaylist => {
-                if let Ok((pl, created, _)) = self.store.create_playlist(&name, Vec::new()) {
+                if let Ok((pl, _created, _)) = self.store.create_playlist(&name, Vec::new()) {
                     let playlists = self.store.playlists();
                     self.playlist_idx = playlists
                         .iter()
@@ -837,13 +757,6 @@ impl App {
                         .unwrap_or(0);
                     self.playlist_track_idx = 0;
                     self.status_msg = format!("Created playlist: {}", pl.name);
-                    if created && self.oauth_authenticated {
-                        self.emit(Effect::RemoteCreatePlaylist {
-                            name: pl.name,
-                            desc: "Created by Zither".to_string(),
-                            tracks: Vec::new(),
-                        });
-                    }
                 }
             }
             PromptMode::SaveQueue => {
@@ -852,7 +765,7 @@ impl App {
                 } else {
                     self.tracks.clone()
                 };
-                if let Ok(pl) = self.store.save_playlist(&name, tracks.clone()) {
+                if let Ok(pl) = self.store.save_playlist(&name, tracks) {
                     self.active_playlist_name = Some(pl.name.clone());
                     let playlists = self.store.playlists();
                     self.playlist_idx = playlists
@@ -862,49 +775,15 @@ impl App {
                     self.playlist_track_idx = 0;
                     self.status_msg =
                         format!("Saved {} tracks to playlist: {}", pl.tracks.len(), pl.name);
-                    if self.oauth_authenticated {
-                        self.emit(Effect::RemoteSyncSavedPlaylist {
-                            name: pl.name,
-                            remote_id: pl.remote_id,
-                            tracks,
-                        });
-                    }
                 }
             }
             PromptMode::AddNewPlaylist => {
                 if let Some(target) = self.add_target.take() {
-                    if let Ok((pl, created, added)) =
+                    if let Ok((pl, _created, _added)) =
                         self.store.create_playlist(&name, vec![target])
                     {
                         self.status_msg = format!("Added to new playlist: {}", pl.name);
-                        if self.oauth_authenticated {
-                            if created {
-                                self.emit(Effect::RemoteCreatePlaylist {
-                                    name: pl.name.clone(),
-                                    desc: "Created by Zither".to_string(),
-                                    tracks: pl.tracks,
-                                });
-                            } else if let (Some(rid), false) = (pl.remote_id, added.is_empty()) {
-                                self.emit(Effect::RemoteAddToPlaylist {
-                                    remote_id: rid,
-                                    video_ids: added.into_iter().map(|t| t.id).collect(),
-                                });
-                            }
-                        }
                     }
-                }
-            }
-            PromptMode::OAuthClientId => {
-                self.oauth_temp_client_id = name;
-                self.prompt_mode = Some(PromptMode::OAuthClientSecret);
-                self.prompt_text.clear();
-                self.status_msg = "Enter Google Cloud OAuth Client Secret".to_string();
-            }
-            PromptMode::OAuthClientSecret => {
-                let cid = std::mem::take(&mut self.oauth_temp_client_id);
-                match self.store.save_client_credentials(&cid, &name) {
-                    Ok(()) => self.start_browser_oauth(),
-                    Err(e) => self.status_msg = format!("OAuth credentials error: {e}"),
                 }
             }
         }
@@ -956,37 +835,6 @@ impl App {
             }
             BgEvent::MuteUpdated(muted) => {
                 self.state.muted = muted;
-            }
-            BgEvent::OAuthCodeReady(info) => {
-                self.oauth_info = Some(info);
-                self.oauth_status = "Waiting for browser authorization...".to_string();
-            }
-            BgEvent::OAuthStatus(msg) => {
-                self.oauth_status = msg;
-            }
-            BgEvent::OAuthError(err) => {
-                self.oauth_error = err;
-            }
-            BgEvent::OAuthSuccess => {
-                self.oauth_authenticated = true;
-                self.oauth_modal_open = false;
-                self.oauth_info = None;
-                self.oauth_error.clear();
-                self.status_msg = "Connected to YouTube Music! Syncing library...".to_string();
-                self.start_ytm_sync(false);
-            }
-            BgEvent::SyncFinished { quiet, result } => {
-                self.syncing = false;
-                match result {
-                    Ok(summary) => {
-                        self.status_msg = summary;
-                    }
-                    Err(err) => {
-                        if !quiet {
-                            self.status_msg = format!("YTMusic sync error: {err}");
-                        }
-                    }
-                }
             }
             BgEvent::PlaybackTick(st) => {
                 self.state = st;
@@ -1604,20 +1452,12 @@ impl App {
                     if let Some(target) = self.add_target.take() {
                         if self.add_picker_idx < playlists.len() {
                             let pl = &playlists[self.add_picker_idx];
-                            let (added, rid) = self.store.add_to_playlist(&pl.name, target.clone());
+                            let (added, _rid) = self.store.add_to_playlist(&pl.name, target.clone());
                             self.status_msg = if added {
                                 format!("Added to {}: {}", pl.name, target.title)
                             } else {
                                 format!("Already in {}: {}", pl.name, target.title)
                             };
-                            if added && self.oauth_authenticated {
-                                if let Some(remote_id) = rid {
-                                    self.emit(Effect::RemoteAddToPlaylist {
-                                        remote_id,
-                                        video_ids: vec![target.id],
-                                    });
-                                }
-                            }
                         } else {
                             self.add_target = Some(target);
                             self.prompt_mode = Some(PromptMode::AddNewPlaylist);
@@ -1630,76 +1470,12 @@ impl App {
             return true;
         }
 
-        if self.oauth_modal_open {
-            match key.code {
-                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('O') => {
-                    self.emit(Effect::CancelOAuth);
-                    self.oauth_modal_open = false;
-                    self.oauth_info = None;
-                    self.oauth_error.clear();
-                }
-                KeyCode::Char('b') if self.oauth_info.is_some() => {
-                    if let Some(info) = &self.oauth_info {
-                        if !info.open_url.is_empty() {
-                            self.emit(Effect::OpenUrl(info.open_url.clone()));
-                            self.oauth_status = "Re-opened browser for authorization...".to_string();
-                        }
-                    }
-                }
-                KeyCode::Enter if self.oauth_info.is_some() => {
-                    if let Some(info) = &self.oauth_info {
-                        if !info.device_code.is_empty() {
-                            self.emit(Effect::CheckOAuthNow(info.device_code.clone()));
-                        }
-                    }
-                }
-                KeyCode::Char('y') if self.oauth_authenticated => {
-                    self.oauth_modal_open = false;
-                    self.start_ytm_sync(false);
-                }
-                KeyCode::Char('l') if self.oauth_authenticated => {
-                    self.start_browser_oauth();
-                }
-                KeyCode::Char('x') if self.oauth_authenticated => {
-                    self.emit(Effect::DisconnectOAuth);
-                    self.oauth_authenticated = false;
-                    self.oauth_modal_open = false;
-                    self.status_msg = "Disconnected from YouTube Music".to_string();
-                }
-                KeyCode::Char('r') if !self.oauth_error.is_empty() => {
-                    self.start_browser_oauth();
-                }
-                KeyCode::Char('c') if !self.oauth_error.is_empty() => {
-                    self.oauth_modal_open = false;
-                    self.oauth_error.clear();
-                    self.prompt_mode = Some(PromptMode::OAuthClientId);
-                    self.prompt_text.clear();
-                }
-                _ => {}
-            }
-            return true;
-        }
-
         if matches!(key.code, KeyCode::Char('q')) {
             return false;
         }
         if matches!(key.code, KeyCode::Char('?')) {
             self.help_scroll = 0;
             self.show_help = true;
-            return true;
-        }
-        if matches!(key.code, KeyCode::Char('O')) {
-            if self.oauth_authenticated {
-                self.oauth_error.clear();
-                self.oauth_info = None;
-                self.oauth_modal_open = true;
-            } else {
-                self.start_browser_oauth();
-            }
-            return true;
-        }
-        if matches!(key.code, KeyCode::Char('y')) {
-            self.start_ytm_sync(false);
             return true;
         }
         if matches!(key.code, KeyCode::Char('R'))
@@ -1880,18 +1656,11 @@ impl App {
                             };
                             self.status_msg =
                                 format!("Removed from {}: {}", pl.name, removed_t.title);
-                            if self.oauth_authenticated {
-                                if let Some(remote_id) = rid {
-                                    self.emit(Effect::RemoteRemoveFromPlaylist {
-                                        remote_id,
-                                        video_id: removed_t.id.clone(),
-                                    });
-                                }
-                            }
+                            let _ = rid;
                         }
                     } else if self.playlist_focus == PlaylistFocus::List {
                         let name = pl.name;
-                        if let Some(remote_opt) = self.store.delete_playlist(&name) {
+                        if let Some(_remote_opt) = self.store.delete_playlist(&name) {
                             if self.active_playlist_name.as_deref() == Some(&name) {
                                 self.active_playlist_name = None;
                             }
@@ -1903,11 +1672,6 @@ impl App {
                             };
                             self.playlist_track_idx = 0;
                             self.status_msg = format!("Deleted playlist: {name}");
-                            if self.oauth_authenticated {
-                                if let Some(remote_id) = remote_opt {
-                                    self.emit(Effect::RemoteDeletePlaylist { remote_id });
-                                }
-                            }
                         }
                     }
                 }
@@ -1925,12 +1689,6 @@ impl App {
                         if saved { "Saved" } else { "Removed" },
                         target.title
                     );
-                    if self.oauth_authenticated {
-                        self.emit(Effect::PushLike {
-                            video_id: target.id,
-                            like: saved,
-                        });
-                    }
                     if self.view == View::Home {
                         let rows = self.home_rows();
                         self.snap_home_selection(&rows);

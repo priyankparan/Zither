@@ -32,27 +32,6 @@ impl Default for AppSettings {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OAuthClientCredentials {
-    pub client_id: String,
-    pub client_secret: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OAuthTokens {
-    pub access_token: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub refresh_token: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub token_type: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_in: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scope: Option<String>,
-}
-
 pub fn default_data_dir() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
         let trimmed = xdg.trim();
@@ -223,7 +202,7 @@ struct StoreData {
     search_history: Vec<String>,
 }
 
-/// Persistent XDG data store for user library, playlists, query history, and OAuth tokens.
+/// Persistent XDG data store for user library, playlists, and query history.
 /// Never wiped by exit cache cleanup.
 #[derive(Clone)]
 pub struct LibraryStore {
@@ -525,118 +504,6 @@ impl LibraryStore {
         let rid = pl.remote_id.clone();
         let _ = write_json_atomic(&self.data_dir.join("playlists.json"), &g.playlists, false);
         (true, rid)
-    }
-
-    pub fn merge_ytmusic_sync(
-        &self,
-        liked_tracks: Vec<Track>,
-        hist_tracks: Vec<Track>,
-        remote_playlists: Vec<Playlist>,
-    ) {
-        if let Ok(mut g) = self.inner.write() {
-            let seen_saved: HashSet<String> = liked_tracks.iter().map(|t| t.id.clone()).collect();
-            let mut merged_saved = liked_tracks;
-            for t in &g.saved {
-                if !seen_saved.contains(&t.id) {
-                    merged_saved.push(t.clone());
-                }
-            }
-            g.saved = merged_saved;
-            let _ = write_json_atomic(&self.data_dir.join("saved.json"), &g.saved, false);
-
-            let mut seen_hist = HashSet::new();
-            let mut merged_hist = Vec::new();
-            for t in hist_tracks.into_iter().chain(g.history.iter().cloned()) {
-                if seen_hist.insert(t.id.clone()) {
-                    merged_hist.push(t);
-                }
-            }
-            merged_hist.truncate(50);
-            g.history = merged_hist;
-            let _ = write_json_atomic(&self.data_dir.join("history.json"), &g.history, false);
-
-            let remote_names: HashSet<String> =
-                remote_playlists.iter().map(|r| r.name.to_lowercase()).collect();
-            let local_only: Vec<Playlist> = g
-                .playlists
-                .iter()
-                .filter(|pl| pl.remote_id.is_none() && !remote_names.contains(&pl.name.to_lowercase()))
-                .cloned()
-                .collect();
-            let mut merged_playlists = remote_playlists;
-            merged_playlists.extend(local_only);
-            g.playlists = merged_playlists;
-            let _ = write_json_atomic(&self.data_dir.join("playlists.json"), &g.playlists, false);
-        }
-    }
-
-    pub fn load_client_credentials(&self) -> Option<OAuthClientCredentials> {
-        let env_id = std::env::var("ZITHER_YTMUSIC_CLIENT_ID")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let env_sec = std::env::var("ZITHER_YTMUSIC_CLIENT_SECRET")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        if let (Some(client_id), Some(client_secret)) = (env_id, env_sec) {
-            return Some(OAuthClientCredentials {
-                client_id,
-                client_secret,
-            });
-        }
-        let path = self.data_dir.join("oauth_client.json");
-        let raw = fs::read_to_string(path).ok()?;
-        let creds: OAuthClientCredentials = serde_json::from_str(&raw).ok()?;
-        if creds.client_id.trim().is_empty() || creds.client_secret.trim().is_empty() {
-            None
-        } else {
-            Some(OAuthClientCredentials {
-                client_id: creds.client_id.trim().to_string(),
-                client_secret: creds.client_secret.trim().to_string(),
-            })
-        }
-    }
-
-    pub fn save_client_credentials(
-        &self,
-        client_id: &str,
-        client_secret: &str,
-    ) -> Result<(), String> {
-        let cid = client_id.trim();
-        let csec = client_secret.trim();
-        if cid.is_empty() || csec.is_empty() {
-            return Err("Client ID and Client Secret cannot be empty".to_string());
-        }
-        let creds = OAuthClientCredentials {
-            client_id: cid.to_string(),
-            client_secret: csec.to_string(),
-        };
-        write_json_atomic(&self.data_dir.join("oauth_client.json"), &creds, true)
-            .map_err(|e| e.to_string())
-    }
-
-    pub fn load_oauth_tokens(&self) -> Option<OAuthTokens> {
-        let path = self.data_dir.join("oauth.json");
-        let raw = fs::read_to_string(path).ok()?;
-        let tokens: OAuthTokens = serde_json::from_str(&raw).ok()?;
-        if tokens.access_token.trim().is_empty() {
-            None
-        } else {
-            Some(tokens)
-        }
-    }
-
-    pub fn save_oauth_tokens(&self, tokens: &OAuthTokens) -> Result<(), String> {
-        write_json_atomic(&self.data_dir.join("oauth.json"), tokens, true)
-            .map_err(|e| e.to_string())
-    }
-
-    pub fn delete_oauth_tokens(&self) {
-        let path = self.data_dir.join("oauth.json");
-        if path.exists() {
-            let _ = fs::remove_file(path);
-        }
     }
 }
 

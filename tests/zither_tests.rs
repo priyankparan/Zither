@@ -170,9 +170,6 @@ fn test_cache_guard_wipes_caches_on_drop_without_touching_user_data() {
 
     let store = LibraryStore::new(Some(data_dir.path().to_path_buf()));
     store.record_search("midnight city", 50);
-    store
-        .save_client_credentials("cid-1", "csec-1")
-        .unwrap();
     let _ = store.create_playlist("Night Drive", vec![Track::new("t1", "Midnight City", "M83", "u", Some(240))]);
 
     let cache_subdir = cache_dir.path().join("zither");
@@ -199,7 +196,6 @@ fn test_cache_guard_wipes_caches_on_drop_without_touching_user_data() {
     let reloaded = LibraryStore::new(Some(data_dir.path().to_path_buf()));
     assert_eq!(reloaded.search_history(), vec!["midnight city"]);
     assert_eq!(reloaded.playlists().len(), 1);
-    assert!(reloaded.load_client_credentials().is_some());
 }
 
 #[test]
@@ -207,7 +203,7 @@ fn test_navigation_play_save_and_help_modal() {
     let dir = TempDir::new().unwrap();
     let store = LibraryStore::new(Some(dir.path().to_path_buf()));
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let mut app = App::new(store.clone(), false, tx);
+    let mut app = App::new(store.clone(), tx);
 
     app.view = View::Tracks;
     app.tracks = vec![
@@ -254,7 +250,7 @@ fn test_searchable_query_history_modal_and_inline_recall() {
     store.record_search("lofi chill beats", 50);
 
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let mut app = App::new(store.clone(), false, tx);
+    let mut app = App::new(store.clone(), tx);
 
     // Inline Up/Down recall in Search bar
     app.handle_key(key(KeyCode::Char('/')));
@@ -310,7 +306,7 @@ fn test_playlist_management_and_tui_rendering_with_help_button_click() {
     let dir = TempDir::new().unwrap();
     let store = LibraryStore::new(Some(dir.path().to_path_buf()));
     let (tx, _rx) = mpsc::unbounded_channel();
-    let mut app = App::new(store.clone(), false, tx);
+    let mut app = App::new(store.clone(), tx);
 
     let t1 = Track::new("t1", "Midnight City", "M83", "https://youtu.be/t1", Some(240));
     let t2 = Track::new("t2", "Resonance", "HOME", "https://youtu.be/t2", Some(210));
@@ -407,7 +403,7 @@ fn test_volume_mode_and_system_mixer_parsers() {
 }
 
 #[test]
-fn test_home_header_snap_and_ytmusic_sync_merge() {
+fn test_home_header_snap_and_playlist_focus() {
     let dir = TempDir::new().unwrap();
     let store = LibraryStore::new(Some(dir.path().to_path_buf()));
     let bad_track = Track::new(
@@ -420,7 +416,7 @@ fn test_home_header_snap_and_ytmusic_sync_merge() {
     store.toggle_saved(bad_track);
 
     let (tx, _rx) = mpsc::unbounded_channel();
-    let mut app = App::new(store.clone(), true, tx);
+    let mut app = App::new(store.clone(), tx);
     let rows = app.home_rows();
     let saved_idx = rows
         .iter()
@@ -431,20 +427,7 @@ fn test_home_header_snap_and_ytmusic_sync_merge() {
     let after = app.home_rows();
     assert!(after.is_empty() || after[app.selected].kind != HomeRowKind::Header);
 
-    // Sync merge preserves local playlists while merging cloud playlists/liked/history
     let _ = store.create_playlist("Local Only", vec![]);
-    store.merge_ytmusic_sync(
-        vec![Track::new("l1", "Liked Song", "Artist L", "u", Some(200))],
-        vec![Track::new("h1", "Hist Song", "Artist H", "u", Some(150))],
-        vec![Playlist {
-            name: "Cloud Mix".to_string(),
-            remote_id: Some("PL123".to_string()),
-            tracks: vec![Track::new("p1", "Cloud Track", "Artist P", "u", Some(180))],
-        }],
-    );
-    assert_eq!(store.saved()[0].id, "l1");
-    assert_eq!(store.history()[0].id, "h1");
-    assert!(store.get_playlist("Cloud Mix").is_some());
     assert!(store.get_playlist("Local Only").is_some());
 
     // Render playlists focus check
@@ -463,7 +446,7 @@ fn test_track_queue_enqueue_reorder_remove_and_render() {
     let dir = TempDir::new().unwrap();
     let store = LibraryStore::new(Some(dir.path().to_path_buf()));
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let mut app = App::new(store.clone(), false, tx);
+    let mut app = App::new(store.clone(), tx);
 
     let t1 = Track::new("q1", "First Song", "Artist A", "https://youtu.be/q1", Some(180));
     let t2 = Track::new("q2", "Second Song", "Artist B", "https://youtu.be/q2", Some(200));
@@ -615,7 +598,7 @@ fn test_footer_shortcut_hint_bar_across_views_and_modes() {
     let dir = TempDir::new().unwrap();
     let store = LibraryStore::new(Some(dir.path().to_path_buf()));
     let (tx, _rx) = mpsc::unbounded_channel();
-    let mut app = App::new(store, false, tx);
+    let mut app = App::new(store, tx);
 
     let backend = TestBackend::new(110, 30);
     let mut terminal = Terminal::new(backend).unwrap();

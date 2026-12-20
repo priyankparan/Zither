@@ -93,8 +93,6 @@ pub fn render(frame: &mut Frame, app: &mut App) {
 
     if app.show_help {
         render_help_modal(frame, app, area);
-    } else if app.oauth_modal_open {
-        render_oauth_modal(frame, app, area);
     } else if app.history_modal_open {
         render_history_modal(frame, app, area);
     } else if app.add_picker_open {
@@ -107,31 +105,6 @@ pub fn render(frame: &mut Frame, app: &mut App) {
 fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
     if app.show_help {
         return vec![("j/k", "scroll"), ("?", "close"), ("Esc", "close")];
-    }
-    if app.oauth_modal_open {
-        if !app.oauth_error.is_empty() {
-            return vec![
-                ("r", "retry"),
-                ("c", "credentials"),
-                ("Esc", "close"),
-            ];
-        }
-        if app.oauth_info.is_some() {
-            return vec![
-                ("b", "browser"),
-                ("Enter", "check"),
-                ("Esc", "cancel"),
-            ];
-        }
-        if app.oauth_authenticated {
-            return vec![
-                ("y", "sync"),
-                ("l", "re-auth"),
-                ("x", "disconnect"),
-                ("Esc", "close"),
-            ];
-        }
-        return vec![("Esc", "cancel")];
     }
     if app.history_modal_open {
         return vec![
@@ -293,11 +266,6 @@ fn render_header(frame: &mut Frame, app: &mut App, area: Rect) {
     }
     if app.volume_mode {
         flags.push("VOL");
-    }
-    if app.syncing {
-        flags.push("SYNC");
-    } else if app.oauth_authenticated {
-        flags.push("YTM");
     }
 
     let help_btn = "[ ? Help ]";
@@ -550,11 +518,7 @@ fn render_home_wide(frame: &mut Frame, app: &App, area: Rect, rows: &[HomeRow]) 
         let inner = block.inner(left_rows[0]);
         frame.render_widget(block, left_rows[0]);
         let iw = inner.width.saturating_sub(2) as usize;
-        let badge = if app.oauth_authenticated {
-            "YTM Connected"
-        } else {
-            "Local"
-        };
+        let badge = "Local";
         let mut line1_spans = vec![Span::styled(
             format!(" {}", truncate("♪ Zither", iw)),
             Style::default().add_modifier(Modifier::BOLD),
@@ -1236,20 +1200,9 @@ fn render_prompt_modal(frame: &mut Frame, app: &App, area: Rect) {
         PromptMode::CreatePlaylist => "Create New Playlist".to_string(),
         PromptMode::SaveQueue => format!("Save Queue ({q_len} tracks) as Playlist"),
         PromptMode::AddNewPlaylist => "New Playlist Name".to_string(),
-        PromptMode::OAuthClientId => "YouTube Music OAuth · Client ID".to_string(),
-        PromptMode::OAuthClientSecret => "YouTube Music OAuth · Client Secret".to_string(),
     };
-    let label = match mode {
-        PromptMode::OAuthClientId => "Google Cloud OAuth Client ID (TVs & Limited Input):",
-        PromptMode::OAuthClientSecret => "Google Cloud OAuth Client Secret:",
-        _ => "Name:",
-    };
-    let is_secret = mode == PromptMode::OAuthClientSecret;
-    let display_val = if is_secret {
-        "•".repeat(app.prompt_text.chars().count())
-    } else {
-        sanitize_text(&app.prompt_text)
-    };
+    let label = "Name:";
+    let display_val = sanitize_text(&app.prompt_text);
     let mw = area.width.saturating_sub(6).clamp(36, 62);
     if area.height < 8 || mw < 28 {
         return;
@@ -1281,102 +1234,6 @@ fn render_prompt_modal(frame: &mut Frame, app: &App, area: Rect) {
         ]),
         inner,
     );
-}
-
-fn render_oauth_modal(frame: &mut Frame, app: &App, area: Rect) {
-    let mw = area.width.saturating_sub(6).clamp(44, 66);
-    let mh = area.height.saturating_sub(2).min(11);
-    if mh < 8 || mw < 34 {
-        return;
-    }
-    let modal = centered_rect(mw, mh, area);
-    frame.render_widget(Clear, modal);
-    let block = box_block("YouTube Music · OAuth & Sync".to_string(), true);
-    let inner = block.inner(modal);
-    frame.render_widget(block, modal);
-    let iw = inner.width.saturating_sub(2) as usize;
-
-    let mut lines = Vec::new();
-    let footer;
-    if !app.oauth_error.is_empty() {
-        lines.push(Line::raw(""));
-        lines.push(Line::from(Span::styled(
-            format!(" {}", truncate(&format!("Error: {}", sanitize_text(&app.oauth_error)), iw)),
-            Style::default().add_modifier(Modifier::BOLD),
-        )));
-        lines.push(Line::raw(""));
-        lines.push(Line::from(Span::styled(
-            format!(" {}", truncate("Tip: Enable YouTube Data API v3 (TV & Limited Input client)", iw)),
-            Style::default().add_modifier(Modifier::DIM),
-        )));
-        footer = "r retry · c edit credentials · Esc close";
-    } else if let Some(info) = &app.oauth_info {
-        let spinner = SPINNER[app.tick % SPINNER.len()];
-        let headline = if info.browser_opened {
-            "Browser opened — sign in & approve access:"
-        } else {
-            "Open this URL in your browser and sign in:"
-        };
-        lines.push(Line::from(Span::styled(
-            format!(" {}", truncate(headline, iw)),
-            Style::default().add_modifier(Modifier::DIM),
-        )));
-        lines.push(Line::raw(""));
-        lines.push(Line::from(format!(
-            " {}",
-            truncate(&format!("URL:   {}", info.verification_url), iw)
-        )));
-        lines.push(Line::from(Span::styled(
-            format!(" {}", truncate(&format!("Code:  {}", info.user_code), iw)),
-            Style::default().add_modifier(Modifier::BOLD),
-        )));
-        lines.push(Line::raw(""));
-        lines.push(Line::from(Span::styled(
-            format!(" {}", truncate(&format!("{spinner} {}", app.oauth_status), iw)),
-            Style::default().add_modifier(Modifier::DIM),
-        )));
-        footer = "b open browser · Enter check now · Esc cancel";
-    } else if app.oauth_authenticated {
-        let (saved_cnt, pl_cnt, hist_cnt) = app.store.counts();
-        lines.push(Line::raw(""));
-        lines.push(Line::from(Span::styled(
-            format!(" {}", truncate("Status: Connected to YouTube Music (OAuth)", iw)),
-            Style::default().add_modifier(Modifier::BOLD),
-        )));
-        lines.push(Line::raw(""));
-        lines.push(Line::from(format!(
-            " {}",
-            truncate(
-                &format!("Synced: {saved_cnt} liked · {hist_cnt} history · {pl_cnt} playlists"),
-                iw,
-            )
-        )));
-        footer = "y sync now · l re-auth browser · x disconnect · Esc close";
-    } else {
-        let spinner = SPINNER[app.tick % SPINNER.len()];
-        let st = if app.oauth_status.is_empty() {
-            "Starting OAuth..."
-        } else {
-            &app.oauth_status
-        };
-        lines.push(Line::raw(""));
-        lines.push(Line::raw(""));
-        lines.push(Line::from(format!(
-            " {}",
-            truncate(&format!("{spinner} {st}"), iw)
-        )));
-        footer = "Esc cancel";
-    }
-
-    while lines.len() < inner.height.saturating_sub(1) as usize {
-        lines.push(Line::raw(""));
-    }
-    lines.truncate(inner.height.saturating_sub(1) as usize);
-    lines.push(Line::from(Span::styled(
-        format!(" {}", truncate(footer, iw)),
-        Style::default().add_modifier(Modifier::DIM),
-    )));
-    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn render_add_picker_modal(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -1564,9 +1421,6 @@ fn render_help_modal(frame: &mut Frame, app: &mut App, area: Rect) {
         ("A / N", "Toggle Auto-Radio / Loudness Normalization"),
         ("L", "Toggle Live Synced Lyrics view"),
         ("Mouse", "Scroll lists · Click select/play · Click bar seek"),
-        ("SECTION", "YouTube Music Sync"),
-        ("O", "YouTube Music browser OAuth & status"),
-        ("y", "Sync Liked Songs, History & Playlists"),
         ("SECTION", "General"),
         ("?", "Toggle this help modal"),
         ("q", "Quit Zither"),

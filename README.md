@@ -4,8 +4,8 @@ Lightweight, ad-free monochrome terminal YouTube Music player written in Rust (`
 
 ## Features
 - **Fast Monochrome TUI (`ratatui` + `crossterm`)** — sub-millisecond rendering, ~9.7 MiB RSS (`~72.6 MiB` total with `mpv`), inherits your terminal's color palette, includes clickable **`[ ? Help ]`** header button
-- **YouTube Music-Focused Search** — queries YouTube Music Songs directly via InnerTube `WEB_REMIX` (even without OAuth), with `yt-dlp` fallback
-- **Native YouTube Music Browser OAuth & Two-Way Sync** — opens your browser automatically via Google Device OAuth and syncs Liked Songs, History, and Playlists
+- **YouTube Music-Focused Search** — queries YouTube Music Songs directly via InnerTube `WEB_REMIX` (no login or account required), with `yt-dlp` fallback
+- **Local Library, Saved Tracks & Playlists** — keeps your saved songs, playlists, and playback history strictly local in `$XDG_DATA_HOME/zither`
 - **Endless Auto-Radio (`A`) & Up Next Suggestions** — playing a song from search queues only that track and automatically loads YouTube Music `RD` radio continuations; **Suggestions** on Home refreshes to match the currently playing track's YouTube Music "Up Next" feed
 - **Live Synced Lyrics (`L`)** — fetches `.lrc` / plain lyrics from `lrclib.net` and highlights active lines synced to playback
 - **Loudness Normalization (`N`)** — live toggle for `mpv`'s `dynaudnorm` filter, persisted across restarts alongside Shuffle, Repeat, and Auto-Radio
@@ -17,46 +17,35 @@ Lightweight, ad-free monochrome terminal YouTube Music player written in Rust (`
 - **Clean Exit Cache Wipe** — removes `$XDG_CACHE_HOME/zither`, temporary `/tmp/zither-*` sockets/files, and in-memory stream caches on exit while preserving user data & `settings.json` in `$XDG_DATA_HOME/zither`
 
 ## Requirements
-Before installing Zither, you need:
+Before installing Zither, install the two runtime dependencies:
 - **`yt-dlp`** and **`mpv`** (for streaming and audio playback)
-- **Rust (`cargo`)** (to build Zither from source)
 - **Optional:** `wpctl`, `pactl`, or `amixer` for system volume sync, and a D-Bus user session for MPRIS2 media controls
 
-### 1. Install system dependencies
+### Install runtime dependencies
 Pick your Linux distribution:
 
 **Arch / Manjaro / EndeavourOS:**
 ```bash
-sudo pacman -S yt-dlp mpv git base-devel
+sudo pacman -S yt-dlp mpv
 ```
 
 **Ubuntu / Debian / Pop!_OS / Mint:**
 ```bash
-sudo apt update && sudo apt install -y mpv yt-dlp git build-essential curl
+sudo apt update && sudo apt install -y mpv yt-dlp
 ```
 *(Note: If your distro's `yt-dlp` package is outdated and playback fails, update it with `pipx install yt-dlp` or download the latest binary from the [yt-dlp releases](https://github.com/yt-dlp/yt-dlp/releases).)*
 
 **Fedora:**
 ```bash
-sudo dnf install -y mpv yt-dlp git gcc
-```
-
-### 2. Install Rust (if you don't have `cargo` yet)
-```bash
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-```
-Follow the on-screen prompt (press Enter for defaults), then reload your shell:
-```bash
-source "$HOME/.cargo/env"
+sudo dnf install -y mpv yt-dlp
 ```
 
 ## Install & Run
 
-### Option A: Clone and run the installer (recommended)
-This builds Zither, installs it to `~/.local/bin/zither`, and creates a desktop entry (`zither.desktop` for `kitty`):
+### Option A: Download a prebuilt release (easiest — no Rust needed)
+Download `zither-linux-x86_64.tar.gz` from the [latest GitHub Release](https://github.com/priyankparan/Zither/releases/latest), extract it, and run `./install.sh`:
 ```bash
-git clone https://github.com/priyankparan/Zither.git
-cd Zither
+tar -xzf zither-linux-x86_64.tar.gz
 ./install.sh
 ```
 
@@ -65,32 +54,37 @@ Then launch Zither from any terminal:
 zither
 ```
 
+### Option B: Build from source
+Install `git`, a C compiler (`base-devel` / `build-essential` / `gcc`), and Rust (`cargo`):
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+source "$HOME/.cargo/env"
+```
+
+Then clone and run `./install.sh`:
+```bash
+git clone https://github.com/priyankparan/Zither.git
+cd Zither
+./install.sh
+```
+
 > **Getting `zither: command not found`?**
 > Make sure `~/.local/bin` is in your `PATH` by adding this line to `~/.bashrc` or `~/.zshrc`, then restarting your terminal:
 > ```bash
 > export PATH="$HOME/.local/bin:$PATH"
 > ```
 
-### Option B: Install directly with Cargo
-If you already have Rust and system dependencies installed:
+### Option C: Install directly with Cargo
 ```bash
 cargo install --git https://github.com/priyankparan/Zither.git
 ```
 
-### Option C: Run from the cloned folder without installing
-```bash
-cargo run --release
-```
-
 ### Updating & Uninstalling
-To update later (from inside the `Zither` folder):
+- If installed from a release tarball, download the new tarball and run `./install.sh`.
+- If built from a cloned repo, run `git pull && ./install.sh`.
+- To uninstall:
 ```bash
-git pull && ./install.sh
-```
-
-To uninstall:
-```bash
-./uninstall.sh          # keeps playlists/history/OAuth in ~/.local/share/zither
+./uninstall.sh          # keeps playlists/history in ~/.local/share/zither
 ./uninstall.sh --purge  # removes everything including user data
 ```
 
@@ -99,13 +93,7 @@ To uninstall:
 zither                 # Launch TUI
 zither <query|url>     # Launch and search or load a playlist immediately
 zither --search <q>    # Launch and search YouTube Music
-zither auth            # Run YouTube Music OAuth setup
 ```
-
-### YouTube Music Sync Setup (Google OAuth)
-1. Create a Google Cloud **OAuth Client ID** (**Desktop app** *or* **TVs and Limited Input devices**) with **YouTube Data API v3** enabled.
-2. Either set `ZITHER_YTMUSIC_CLIENT_ID` and `ZITHER_YTMUSIC_CLIENT_SECRET`, or enter them when prompted.
-3. Press `O` inside Zither (or run `zither auth`) to automatically open your browser and authorize your account (stored strictly locally in `$XDG_DATA_HOME/zither/` with `0600` permissions).
 
 ## Keybinds
 - `?` — Toggle Help overlay (or click `[ ? Help ]`)
@@ -118,9 +106,8 @@ zither auth            # Run YouTube Music OAuth setup
 - `e` / `E` — Enqueue track at end / insert as Play Next
 - `K` / `J` or `[` / `]` — Move queued song up / down (`Shift+↑` / `Shift+↓` also supported)
 - `d` / `C` — Remove selected queued song / clear upcoming queue (or delete playlist item in Playlists)
-- `b` — Save / unsave track (syncs Like rating if connected)
+- `b` — Save / unsave track locally
 - `c` / `S` / `a` — Create playlist, save queue as playlist, add track to playlist
-- `O` / `y` — YouTube Music browser OAuth modal / sync now
 - `Space` / `n` / `p` / `←` / `→` — Play/Pause, Next, Previous, Seek ±5s
 - `v` / `m` / `+` / `-` — Interactive volume slider, Mute toggle, Volume ±5%
 - `r` / `l` / `A` / `N` — Toggle Shuffle, Repeat, Auto-Radio, Loudness Normalization
