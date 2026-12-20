@@ -46,6 +46,7 @@ sudo dnf install -y mpv yt-dlp
 Download `zither-linux-x86_64.tar.gz` from the [latest GitHub Release](https://github.com/priyankparan/Zither/releases/latest), extract it, and run `./install.sh`:
 ```bash
 tar -xzf zither-linux-x86_64.tar.gz
+cd zither-linux-x86_64
 ./install.sh
 ```
 

@@ -29,7 +29,7 @@ if command -v kitty >/dev/null 2>&1; then
 Type=Application
 Name=Zither
 Comment=Lightweight terminal YouTube Music player
-Exec=kitty --class zither -e $INSTALL_BIN
+Exec=kitty --class zither -e "$INSTALL_BIN"
 Icon=multimedia-player
 Terminal=false
 Categories=AudioVideo;Audio;Music;Player;
@@ -41,7 +41,7 @@ else
 Type=Application
 Name=Zither
 Comment=Lightweight terminal YouTube Music player
-Exec=$INSTALL_BIN
+Exec="$INSTALL_BIN"
 Icon=multimedia-player
 Terminal=true
 Categories=AudioVideo;Audio;Music;Player;
