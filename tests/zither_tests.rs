@@ -219,7 +219,7 @@ fn test_navigation_play_save_and_help_modal() {
     assert_eq!(store.history()[0].id, "2");
     let mut saw_play = false;
     while let Ok(eff) = rx.try_recv() {
-        if let Effect::PlayTrack(t) = eff {
+        if let Effect::PlayTrack { track: t, .. } = eff {
             assert_eq!(t.id, "2");
             saw_play = true;
         }
@@ -294,11 +294,107 @@ fn test_searchable_query_history_modal_and_inline_recall() {
     app.handle_bg_event(BgEvent::SearchFinished {
         query: "synthwave night".to_string(),
         result: Ok(vec![]),
+        artists: Vec::new(),
+        albums: Vec::new(),
     });
     app.handle_key(ctrl('r'));
     assert!(app.history_modal_open);
     app.handle_key(ctrl('d'));
     assert!(!store.search_history().iter().any(|q| q == "synthwave night"));
+}
+
+#[test]
+fn test_stale_play_error_and_loading_tick_do_not_skip() {
+    let dir = TempDir::new().unwrap();
+    let store = LibraryStore::new(Some(dir.path().to_path_buf()));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut app = App::new(store, tx);
+
+    let t1 = Track::new("s1", "Song 1", "A", "https://youtu.be/s1", Some(180));
+    let t2 = Track::new("s2", "Song 2", "B", "https://youtu.be/s2", Some(200));
+    app.queue = vec![t1.clone(), t2.clone()];
+
+    app.play_index(0);
+    let gen1 = app.play_gen;
+    app.play_index(1);
+    let gen2 = app.play_gen;
+    assert_ne!(gen1, gen2);
+    assert!(app.play_loading);
+    while rx.try_recv().is_ok() {}
+
+    // Stale error from gen1 must NOT retry or skip gen2
+    app.handle_bg_event(BgEvent::PlayError {
+        gen: gen1,
+        error: "stale failure".to_string(),
+    });
+    assert_eq!(app.current_track.as_ref().unwrap().id, "s2");
+    assert!(rx.try_recv().is_err());
+
+    // Idle ticks while play_loading is true must NOT skip gen2
+    for _ in 0..60 {
+        app.handle_bg_event(BgEvent::PlaybackTick(zither::player::PlaybackState {
+            idle: true,
+            ..Default::default()
+        }));
+    }
+    assert_eq!(app.current_track.as_ref().unwrap().id, "s2");
+    assert!(rx.try_recv().is_err());
+
+    // Once PlayStarted arrives for gen2, play_loading clears
+    app.handle_bg_event(BgEvent::PlayStarted { gen: gen2 });
+    assert!(!app.play_loading);
+}
+
+#[test]
+fn test_search_artists_and_albums_tabs_and_browse() {
+    let dir = TempDir::new().unwrap();
+    let store = LibraryStore::new(Some(dir.path().to_path_buf()));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut app = App::new(store, tx);
+
+    app.handle_bg_event(BgEvent::SearchFinished {
+        query: "linkin park".to_string(),
+        result: Ok(vec![Track::new("t1", "Numb", "Linkin Park", "u", Some(187))]),
+        artists: vec![zither::model::CollectionItem {
+            kind: zither::model::CollectionKind::Artist,
+            name: "Linkin Park".to_string(),
+            subtitle: "Artist".to_string(),
+            browse_id: "UCxgN32UVVztKAQd2HkXzBtw".to_string(),
+        }],
+        albums: vec![zither::model::CollectionItem {
+            kind: zither::model::CollectionKind::Album,
+            name: "Meteora".to_string(),
+            subtitle: "Album • Linkin Park • 2003".to_string(),
+            browse_id: "MPREb_DOhy8PyMH41".to_string(),
+        }],
+    });
+    assert_eq!(app.search_tab, zither::app::SearchTab::Songs);
+
+    app.handle_key(key(KeyCode::Char('2')));
+    assert_eq!(app.search_tab, zither::app::SearchTab::Artists);
+    app.handle_key(key(KeyCode::Enter));
+    let mut saw_artist = false;
+    while let Ok(eff) = rx.try_recv() {
+        if let Effect::BrowseCollection { name, browse_id } = eff {
+            assert_eq!(name, "Linkin Park");
+            assert_eq!(browse_id, "UCxgN32UVVztKAQd2HkXzBtw");
+            saw_artist = true;
+        }
+    }
+    assert!(saw_artist);
+
+    app.handle_key(key(KeyCode::Char('3')));
+    assert_eq!(app.search_tab, zither::app::SearchTab::Albums);
+    app.handle_key(key(KeyCode::Enter));
+    let mut saw_album = false;
+    while let Ok(eff) = rx.try_recv() {
+        if let Effect::BrowseCollection { name, browse_id } = eff {
+            assert_eq!(name, "Meteora");
+            assert_eq!(browse_id, "MPREb_DOhy8PyMH41");
+            saw_album = true;
+        }
+    }
+    assert!(saw_album);
 }
 
 #[test]
@@ -489,6 +585,8 @@ fn test_track_queue_enqueue_reorder_remove_and_render() {
     app.handle_bg_event(BgEvent::SearchFinished {
         query: "ambient".to_string(),
         result: Ok(vec![t4.clone()]),
+        artists: Vec::new(),
+        albums: Vec::new(),
     });
     assert_eq!(app.tracks.len(), 1);
     assert_eq!(app.queue.len(), 4);

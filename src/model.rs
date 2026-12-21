@@ -81,6 +81,20 @@ impl Track {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CollectionKind {
+    Artist,
+    Album,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectionItem {
+    pub kind: CollectionKind,
+    pub name: String,
+    pub subtitle: String,
+    pub browse_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Playlist {
     pub name: String,

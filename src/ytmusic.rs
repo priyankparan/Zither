@@ -1,4 +1,4 @@
-use crate::model::{parse_artist_title, parse_duration_text, Track};
+use crate::model::{parse_artist_title, parse_duration_text, CollectionItem, CollectionKind, Track};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::io;
@@ -8,6 +8,8 @@ use url::Url;
 
 const YTM_BASE: &str = "https://music.youtube.com/youtubei/v1";
 const YTM_SONGS_SEARCH_PARAMS: &str = "EgWKAQIIAWoMEA4QChADEAQQCRAF";
+const YTM_ARTISTS_SEARCH_PARAMS: &str = "EgWKAQIgAWoMEA4QChADEAQQCRAF";
+const YTM_ALBUMS_SEARCH_PARAMS: &str = "EgWKAQIYAWoMEA4QChADEAQQCRAF";
 
 fn innertube_context() -> Value {
     json!({
@@ -84,6 +86,59 @@ impl YTMusicClient {
                     "params": YTM_SONGS_SEARCH_PARAMS,
                 }),
             )
+            .await?;
+
+        let mut tracks = Vec::new();
+        let mut seen = HashSet::new();
+        collect_renderer_tracks(&resp, &mut tracks, &mut seen, limit);
+        Ok(tracks)
+    }
+
+    pub async fn search_artists(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<CollectionItem>, String> {
+        let resp = self
+            .innertube_post(
+                "search",
+                json!({
+                    "query": query,
+                    "params": YTM_ARTISTS_SEARCH_PARAMS,
+                }),
+            )
+            .await?;
+
+        let mut items = Vec::new();
+        let mut seen = HashSet::new();
+        collect_collection_items(&resp, CollectionKind::Artist, &mut items, &mut seen, limit);
+        Ok(items)
+    }
+
+    pub async fn search_albums(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<CollectionItem>, String> {
+        let resp = self
+            .innertube_post(
+                "search",
+                json!({
+                    "query": query,
+                    "params": YTM_ALBUMS_SEARCH_PARAMS,
+                }),
+            )
+            .await?;
+
+        let mut items = Vec::new();
+        let mut seen = HashSet::new();
+        collect_collection_items(&resp, CollectionKind::Album, &mut items, &mut seen, limit);
+        Ok(items)
+    }
+
+    pub async fn get_browse_tracks(&self, browse_id: &str, limit: usize) -> Result<Vec<Track>, String> {
+        let resp = self
+            .innertube_post("browse", json!({ "browseId": browse_id }))
             .await?;
 
         let mut tracks = Vec::new();
@@ -542,6 +597,68 @@ fn collect_renderer_tracks_with_set_id(
         Value::Array(arr) => {
             for v in arr {
                 collect_renderer_tracks_with_set_id(v, out, seen, limit);
+                if out.len() >= limit {
+                    return;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_collection_items(
+    node: &Value,
+    kind: CollectionKind,
+    out: &mut Vec<CollectionItem>,
+    seen: &mut HashSet<String>,
+    limit: usize,
+) {
+    if out.len() >= limit {
+        return;
+    }
+    match node {
+        Value::Object(map) => {
+            if let Some(item) = map.get("musicResponsiveListItemRenderer") {
+                if let Some(browse_id) = item
+                    .pointer("/navigationEndpoint/browseEndpoint/browseId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    let name = item
+                        .pointer("/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text")
+                        .map(join_runs_text)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    let subtitle = item
+                        .pointer("/flexColumns/1/musicResponsiveListItemFlexColumnRenderer/text")
+                        .map(join_runs_text)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    if !name.is_empty() && seen.insert(browse_id.to_string()) {
+                        out.push(CollectionItem {
+                            kind,
+                            name,
+                            subtitle,
+                            browse_id: browse_id.to_string(),
+                        });
+                        if out.len() >= limit {
+                            return;
+                        }
+                    }
+                }
+            }
+            for v in map.values() {
+                collect_collection_items(v, kind, out, seen, limit);
+                if out.len() >= limit {
+                    return;
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                collect_collection_items(v, kind, out, seen, limit);
                 if out.len() >= limit {
                     return;
                 }

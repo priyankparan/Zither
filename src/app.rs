@@ -1,5 +1,5 @@
 use crate::lyrics::LyricsData;
-use crate::model::{Playlist, Track};
+use crate::model::{CollectionItem, Playlist, Track};
 use crate::player::PlaybackState;
 use crate::store::{AppSettings, LibraryStore};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -26,6 +26,13 @@ impl View {
             View::Lyrics => "LYRICS",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchTab {
+    Songs,
+    Artists,
+    Albums,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,8 +69,18 @@ pub struct HomeRow {
 #[derive(Debug, Clone)]
 pub enum Effect {
     Search(String),
-    PlayTrack(Track),
-    RetryTrack(Track),
+    BrowseCollection {
+        name: String,
+        browse_id: String,
+    },
+    PlayTrack {
+        gen: u64,
+        track: Track,
+    },
+    RetryTrack {
+        gen: u64,
+        track: Track,
+    },
     PrefetchTrack(Track),
     FetchRadio {
         seed_id: String,
@@ -85,8 +102,20 @@ pub enum BgEvent {
     SearchFinished {
         query: String,
         result: Result<Vec<Track>, String>,
+        artists: Vec<CollectionItem>,
+        albums: Vec<CollectionItem>,
     },
-    PlayError(String),
+    CollectionLoaded {
+        name: String,
+        result: Result<Vec<Track>, String>,
+    },
+    PlayStarted {
+        gen: u64,
+    },
+    PlayError {
+        gen: u64,
+        error: String,
+    },
     VolumeUpdated {
         volume: u8,
         muted: Option<bool>,
@@ -117,6 +146,9 @@ pub struct App {
     pub store: LibraryStore,
     pub view: View,
     pub tracks: Vec<Track>,
+    pub artists: Vec<CollectionItem>,
+    pub albums: Vec<CollectionItem>,
+    pub search_tab: SearchTab,
     pub suggestions: Vec<Track>,
     pub suggestions_loading: bool,
     pub suggestions_seed_id: Option<String>,
@@ -173,6 +205,8 @@ pub struct App {
     pub status_msg: String,
     pub state: PlaybackState,
     pub was_playing: bool,
+    pub play_gen: u64,
+    pub play_loading: bool,
     retried_current: bool,
     loading_ticks: usize,
     pub tick: usize,
@@ -190,6 +224,9 @@ impl App {
             store,
             view: View::Home,
             tracks: Vec::new(),
+            artists: Vec::new(),
+            albums: Vec::new(),
+            search_tab: SearchTab::Songs,
             suggestions: Vec::new(),
             suggestions_loading: false,
             suggestions_seed_id: None,
@@ -241,6 +278,8 @@ impl App {
             status_msg: "Ready — press / to search or ? for help".to_string(),
             state: PlaybackState::default(),
             was_playing: false,
+            play_gen: 0,
+            play_loading: false,
             retried_current: false,
             loading_ticks: 0,
             tick: 0,
@@ -400,12 +439,21 @@ impl App {
         self.current_index = index;
         self.pending_next_idx = None;
         self.current_track = Some(track.clone());
+        self.play_gen = self.play_gen.wrapping_add(1);
+        let gen = self.play_gen;
+        self.play_loading = true;
         self.was_playing = false;
         self.retried_current = false;
         self.loading_ticks = 0;
+        self.state.idle = true;
+        self.state.position = 0.0;
+        self.state.duration = 0.0;
         self.status_msg = format!("Loading: {}", track.title);
         self.store.record_play(track.clone(), 25);
-        self.emit(Effect::PlayTrack(track.clone()));
+        self.emit(Effect::PlayTrack {
+            gen,
+            track: track.clone(),
+        });
         if self.view == View::Lyrics {
             self.request_lyrics(&track);
         }
@@ -791,18 +839,28 @@ impl App {
 
     pub fn handle_bg_event(&mut self, ev: BgEvent) {
         match ev {
-            BgEvent::SearchFinished { query: _, result } => {
+            BgEvent::SearchFinished {
+                query: _,
+                result,
+                artists,
+                albums,
+            } => {
                 self.searching = false;
+                self.artists = artists;
+                self.albums = albums;
+                self.search_tab = SearchTab::Songs;
                 match result {
                     Ok(results) => {
                         let count = results.len();
+                        let ac = self.artists.len();
+                        let alc = self.albums.len();
                         self.tracks = results;
                         self.active_playlist_name = None;
                         self.view = View::Tracks;
                         self.selected = 0;
                         self.scroll = 0;
-                        self.status_msg = if count > 0 {
-                            format!("{count} tracks found")
+                        self.status_msg = if count > 0 || ac > 0 || alc > 0 {
+                            format!("{count} songs · {ac} artists · {alc} albums (1/2/3 to switch)")
                         } else {
                             "No results".to_string()
                         };
@@ -812,13 +870,42 @@ impl App {
                     }
                 }
             }
-            BgEvent::PlayError(err) => {
+            BgEvent::CollectionLoaded { name, result } => {
+                self.searching = false;
+                match result {
+                    Ok(results) => {
+                        let count = results.len();
+                        self.tracks = results;
+                        self.active_playlist_name = Some(name.clone());
+                        self.search_tab = SearchTab::Songs;
+                        self.view = View::Tracks;
+                        self.selected = 0;
+                        self.scroll = 0;
+                        self.status_msg = format!("{name}: {count} tracks");
+                    }
+                    Err(err) => {
+                        self.status_msg = format!("Failed to load {name}: {err}");
+                    }
+                }
+            }
+            BgEvent::PlayStarted { gen } => {
+                if gen == self.play_gen {
+                    self.play_loading = false;
+                    self.loading_ticks = 0;
+                }
+            }
+            BgEvent::PlayError { gen, error: err } => {
+                if gen != self.play_gen {
+                    return;
+                }
+                self.play_loading = false;
                 if !self.retried_current {
                     if let Some(track) = self.current_track.clone() {
                         self.retried_current = true;
+                        self.play_loading = true;
                         self.loading_ticks = 0;
                         self.status_msg = format!("Retrying: {}", track.title);
-                        self.emit(Effect::RetryTrack(track));
+                        self.emit(Effect::RetryTrack { gen, track });
                         return;
                     }
                 }
@@ -837,6 +924,12 @@ impl App {
                 self.state.muted = muted;
             }
             BgEvent::PlaybackTick(st) => {
+                if self.play_loading {
+                    self.state.volume = st.volume;
+                    self.state.muted = st.muted;
+                    self.state.system_synced = st.system_synced;
+                    return;
+                }
                 self.state = st;
                 if !st.idle && st.duration > 0.0 {
                     self.was_playing = true;
@@ -848,12 +941,16 @@ impl App {
                 } else if !self.was_playing && st.idle {
                     if let Some(track) = self.current_track.clone() {
                         self.loading_ticks += 1;
-                        if self.loading_ticks >= 40 {
+                        if self.loading_ticks >= 100 {
                             self.loading_ticks = 0;
                             if !self.retried_current {
                                 self.retried_current = true;
+                                self.play_loading = true;
                                 self.status_msg = format!("Retrying: {}", track.title);
-                                self.emit(Effect::RetryTrack(track));
+                                self.emit(Effect::RetryTrack {
+                                    gen: self.play_gen,
+                                    track,
+                                });
                             } else if self.queue.len() > 1 {
                                 self.status_msg = format!("Skipped unplayable: {}", track.title);
                                 self.play_next();
@@ -1724,8 +1821,13 @@ impl App {
                     }
                 }
                 View::Tracks => {
-                    if !self.tracks.is_empty() {
-                        self.selected = (self.selected + 1).min(self.tracks.len() - 1);
+                    let len = match self.search_tab {
+                        SearchTab::Songs => self.tracks.len(),
+                        SearchTab::Artists => self.artists.len(),
+                        SearchTab::Albums => self.albums.len(),
+                    };
+                    if len > 0 {
+                        self.selected = (self.selected + 1).min(len - 1);
                     }
                 }
                 View::Queue => {
@@ -1757,11 +1859,13 @@ impl App {
                     }
                 }
                 View::Tracks => {
-                    if !self.tracks.is_empty() {
-                        self.selected = self
-                            .selected
-                            .min(self.tracks.len() - 1)
-                            .saturating_sub(1);
+                    let len = match self.search_tab {
+                        SearchTab::Songs => self.tracks.len(),
+                        SearchTab::Artists => self.artists.len(),
+                        SearchTab::Albums => self.albums.len(),
+                    };
+                    if len > 0 {
+                        self.selected = self.selected.min(len - 1).saturating_sub(1);
                     }
                 }
                 View::Queue => {
@@ -1774,6 +1878,21 @@ impl App {
                 }
                 View::Lyrics => {}
             },
+            KeyCode::Char('1') if self.view == View::Tracks => {
+                self.search_tab = SearchTab::Songs;
+                self.selected = 0;
+                self.scroll = 0;
+            }
+            KeyCode::Char('2') if self.view == View::Tracks => {
+                self.search_tab = SearchTab::Artists;
+                self.selected = 0;
+                self.scroll = 0;
+            }
+            KeyCode::Char('3') if self.view == View::Tracks => {
+                self.search_tab = SearchTab::Albums;
+                self.selected = 0;
+                self.scroll = 0;
+            }
             KeyCode::Enter => match self.view {
                 View::Home => {
                     let rows = self.home_rows();
@@ -1805,12 +1924,34 @@ impl App {
                         }
                     }
                 }
-                View::Tracks => {
-                    if !self.tracks.is_empty() {
-                        let sel = self.selected.min(self.tracks.len() - 1);
-                        self.play_from_tracks(sel);
+                View::Tracks => match self.search_tab {
+                    SearchTab::Songs => {
+                        if !self.tracks.is_empty() {
+                            let sel = self.selected.min(self.tracks.len() - 1);
+                            self.play_from_tracks(sel);
+                        }
                     }
-                }
+                    SearchTab::Artists => {
+                        if let Some(artist) = self.artists.get(self.selected).cloned() {
+                            self.searching = true;
+                            self.status_msg = format!("Loading artist: {}...", artist.name);
+                            self.emit(Effect::BrowseCollection {
+                                name: artist.name,
+                                browse_id: artist.browse_id,
+                            });
+                        }
+                    }
+                    SearchTab::Albums => {
+                        if let Some(album) = self.albums.get(self.selected).cloned() {
+                            self.searching = true;
+                            self.status_msg = format!("Loading album: {}...", album.name);
+                            self.emit(Effect::BrowseCollection {
+                                name: album.name,
+                                browse_id: album.browse_id,
+                            });
+                        }
+                    }
+                },
                 View::Queue => {
                     if !self.queue.is_empty() {
                         let sel = self.queue_idx.min(self.queue.len() - 1);

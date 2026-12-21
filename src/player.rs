@@ -7,6 +7,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -218,6 +219,7 @@ pub struct MpvController {
     socket_path: PathBuf,
     cache: CacheManager,
     system_backend: Option<VolumeBackend>,
+    active_gen: AtomicU64,
     inner: Mutex<MpvInner>,
 }
 
@@ -272,6 +274,7 @@ impl MpvController {
             socket_path: sock,
             cache,
             system_backend: backend,
+            active_gen: AtomicU64::new(0),
             inner: Mutex::new(MpvInner {
                 proc: None,
                 volume: 70,
@@ -485,6 +488,47 @@ impl MpvController {
         self.resolve_stream_info(track)
             .map(|i| i.url)
             .unwrap_or_else(|_| track.url.clone())
+    }
+
+    pub fn set_active_gen(&self, gen: u64) {
+        self.active_gen.store(gen, Ordering::SeqCst);
+    }
+
+    pub fn is_active_gen(&self, gen: u64) -> bool {
+        self.active_gen.load(Ordering::SeqCst) == gen
+    }
+
+    pub fn play_track_for_gen(&self, gen: u64, track: &Track, fresh: bool) -> Result<bool, String> {
+        if !self.is_active_gen(gen) {
+            return Ok(false);
+        }
+        if fresh {
+            self.cache.invalidate_stream_url(&track.id);
+        }
+        self.start()?;
+        let info = self.resolve_stream_info(track)?;
+        if !self.is_active_gen(gen) {
+            return Ok(false);
+        }
+        if let Some(ua) = info.user_agent {
+            self.command(&[json!("set_property"), json!("user-agent"), json!(ua)]);
+        }
+        if !info.headers.is_empty() {
+            self.command(&[
+                json!("set_property"),
+                json!("http-header-fields"),
+                json!(info.headers),
+            ]);
+        }
+        self.command(&[
+            json!("set_property"),
+            json!("force-media-title"),
+            json!(format!("{} - {}", track.artist, track.title)),
+        ]);
+        self.command(&[json!("loadfile"), json!(info.url), json!("replace")])
+            .ok_or_else(|| "mpv IPC failed to load stream".to_string())?;
+        self.command(&[json!("set_property"), json!("pause"), json!(false)]);
+        Ok(true)
     }
 
     pub fn play_track(&self, track: &Track) -> Result<(), String> {

@@ -699,7 +699,21 @@ fn render_home_track_panel(
 }
 
 fn render_tracks(frame: &mut Frame, app: &mut App, area: Rect) {
-    let block = box_block("Tracks".to_string(), false);
+    let tab_bar = format!(
+        "{} [1] Songs ({})  {} [2] Artists ({})  {} [3] Albums ({})",
+        if app.search_tab == crate::app::SearchTab::Songs { "▸" } else { " " },
+        app.tracks.len(),
+        if app.search_tab == crate::app::SearchTab::Artists { "▸" } else { " " },
+        app.artists.len(),
+        if app.search_tab == crate::app::SearchTab::Albums { "▸" } else { " " },
+        app.albums.len(),
+    );
+    let title = if let Some(name) = &app.active_playlist_name {
+        format!("Tracks · {}  |  {}", truncate(&sanitize_text(name), 24), tab_bar)
+    } else {
+        tab_bar
+    };
+    let block = box_block(title, false);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -709,45 +723,94 @@ fn render_tracks(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
 
-    if app.tracks.is_empty() {
-        app.selected = 0;
-        app.scroll = 0;
-        let hint = if app.searching {
-            "Searching..."
-        } else {
-            &app.status_msg
-        };
-        frame.render_widget(
-            Paragraph::new(format!(" {}", truncate(&sanitize_text(hint), inner_w)))
-                .style(Style::default().add_modifier(Modifier::DIM)),
-            inner,
-        );
-        return;
+    match app.search_tab {
+        crate::app::SearchTab::Songs => {
+            if app.tracks.is_empty() {
+                app.selected = 0;
+                app.scroll = 0;
+                let hint = if app.searching {
+                    "Searching..."
+                } else {
+                    &app.status_msg
+                };
+                frame.render_widget(
+                    Paragraph::new(format!(" {}", truncate(&sanitize_text(hint), inner_w)))
+                        .style(Style::default().add_modifier(Modifier::DIM)),
+                    inner,
+                );
+                return;
+            }
+            app.selected = app.selected.min(app.tracks.len() - 1);
+            if app.selected < app.scroll {
+                app.scroll = app.selected;
+            } else if app.selected >= app.scroll + inner_h {
+                app.scroll = app.selected + 1 - inner_h;
+            }
+            let mut lines = Vec::with_capacity(inner_h);
+            for (idx, t) in app.tracks.iter().enumerate().skip(app.scroll).take(inner_h) {
+                let is_sel = idx == app.selected;
+                let is_cur = app.current_track.as_ref().is_some_and(|c| c.id == t.id);
+                let star = app.store.is_saved(&t.id);
+                let line = format_track_line(t, is_sel, is_cur, star, false, inner_w);
+                let style = if is_sel {
+                    Style::default().add_modifier(Modifier::REVERSED)
+                } else if is_cur {
+                    Style::default().add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+                lines.push(Line::from(Span::styled(format!(" {line}"), style)));
+            }
+            frame.render_widget(Paragraph::new(lines), inner);
+        }
+        crate::app::SearchTab::Artists | crate::app::SearchTab::Albums => {
+            let items = if app.search_tab == crate::app::SearchTab::Artists {
+                &app.artists
+            } else {
+                &app.albums
+            };
+            if items.is_empty() {
+                app.selected = 0;
+                app.scroll = 0;
+                let hint = if app.searching {
+                    "Searching..."
+                } else if app.search_tab == crate::app::SearchTab::Artists {
+                    "No artists found"
+                } else {
+                    "No albums found"
+                };
+                frame.render_widget(
+                    Paragraph::new(format!(" {}", truncate(hint, inner_w)))
+                        .style(Style::default().add_modifier(Modifier::DIM)),
+                    inner,
+                );
+                return;
+            }
+            app.selected = app.selected.min(items.len() - 1);
+            if app.selected < app.scroll {
+                app.scroll = app.selected;
+            } else if app.selected >= app.scroll + inner_h {
+                app.scroll = app.selected + 1 - inner_h;
+            }
+            let icon = if app.search_tab == crate::app::SearchTab::Artists { "●" } else { "▣" };
+            let mut lines = Vec::with_capacity(inner_h);
+            for (idx, item) in items.iter().enumerate().skip(app.scroll).take(inner_h) {
+                let is_sel = idx == app.selected;
+                let left = format!("{icon} {}", sanitize_text(&item.name));
+                let right = sanitize_text(&item.subtitle);
+                let rw = right.chars().count().min(inner_w / 2);
+                let lw = inner_w.saturating_sub(rw + 2);
+                let line = format!("{}  {}", pad_right(&left, lw), truncate(&right, rw));
+                let style = if is_sel {
+                    Style::default().add_modifier(Modifier::REVERSED)
+                } else {
+                    Style::default()
+                };
+                lines.push(Line::from(Span::styled(format!(" {line}"), style)));
+            }
+            frame.render_widget(Paragraph::new(lines), inner);
+        }
     }
-
-    app.selected = app.selected.min(app.tracks.len() - 1);
-    if app.selected < app.scroll {
-        app.scroll = app.selected;
-    } else if app.selected >= app.scroll + inner_h {
-        app.scroll = app.selected + 1 - inner_h;
-    }
-
-    let mut lines = Vec::with_capacity(inner_h);
-    for (idx, t) in app.tracks.iter().enumerate().skip(app.scroll).take(inner_h) {
-        let is_sel = idx == app.selected;
-        let is_cur = app.current_track.as_ref().is_some_and(|c| c.id == t.id);
-        let star = app.store.is_saved(&t.id);
-        let line = format_track_line(t, is_sel, is_cur, star, false, inner_w);
-        let style = if is_sel {
-            Style::default().add_modifier(Modifier::REVERSED)
-        } else if is_cur {
-            Style::default().add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-        };
-        lines.push(Line::from(Span::styled(format!(" {line}"), style)));
-    }
-    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn render_queue(frame: &mut Frame, app: &mut App, area: Rect) {

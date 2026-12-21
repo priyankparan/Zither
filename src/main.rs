@@ -133,25 +133,63 @@ async fn run_tui(
                     let ytm_c = fx_ytm.clone();
                     let tx = fx_bg_tx.clone();
                     tokio::spawn(async move {
-                        let res = search_tracks(&query, 25, Some(&ytm_c)).await;
-                        let _ = tx.send(BgEvent::SearchFinished { query, result: res });
-                    });
-                }
-                Effect::PlayTrack(track) => {
-                    let p = fx_player.clone();
-                    let tx = fx_bg_tx.clone();
-                    tokio::task::spawn_blocking(move || {
-                        if let Err(e) = p.play_track(&track) {
-                            let _ = tx.send(BgEvent::PlayError(e));
+                        let is_url = query.starts_with("http://") || query.starts_with("https://");
+                        if is_url {
+                            let res = search_tracks(&query, 25, Some(&ytm_c)).await;
+                            let _ = tx.send(BgEvent::SearchFinished {
+                                query,
+                                result: res,
+                                artists: Vec::new(),
+                                albums: Vec::new(),
+                            });
+                        } else {
+                            let (songs, artists, albums) = tokio::join!(
+                                search_tracks(&query, 25, Some(&ytm_c)),
+                                ytm_c.search_artists(&query, 15),
+                                ytm_c.search_albums(&query, 15),
+                            );
+                            let _ = tx.send(BgEvent::SearchFinished {
+                                query,
+                                result: songs,
+                                artists: artists.unwrap_or_default(),
+                                albums: albums.unwrap_or_default(),
+                            });
                         }
                     });
                 }
-                Effect::RetryTrack(track) => {
+                Effect::BrowseCollection { name, browse_id } => {
+                    let ytm_c = fx_ytm.clone();
+                    let tx = fx_bg_tx.clone();
+                    tokio::spawn(async move {
+                        let res = ytm_c.get_browse_tracks(&browse_id, 50).await;
+                        let _ = tx.send(BgEvent::CollectionLoaded { name, result: res });
+                    });
+                }
+                Effect::PlayTrack { gen, track } => {
                     let p = fx_player.clone();
                     let tx = fx_bg_tx.clone();
-                    tokio::task::spawn_blocking(move || {
-                        if let Err(e) = p.play_track_fresh(&track) {
-                            let _ = tx.send(BgEvent::PlayError(e));
+                    p.set_active_gen(gen);
+                    tokio::task::spawn_blocking(move || match p.play_track_for_gen(gen, &track, false) {
+                        Ok(true) => {
+                            let _ = tx.send(BgEvent::PlayStarted { gen });
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            let _ = tx.send(BgEvent::PlayError { gen, error });
+                        }
+                    });
+                }
+                Effect::RetryTrack { gen, track } => {
+                    let p = fx_player.clone();
+                    let tx = fx_bg_tx.clone();
+                    p.set_active_gen(gen);
+                    tokio::task::spawn_blocking(move || match p.play_track_for_gen(gen, &track, true) {
+                        Ok(true) => {
+                            let _ = tx.send(BgEvent::PlayStarted { gen });
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            let _ = tx.send(BgEvent::PlayError { gen, error });
                         }
                     });
                 }
