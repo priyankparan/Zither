@@ -418,8 +418,8 @@ impl MpvController {
         }
         let payload = format!("{}\n", json!({ "command": args }));
         let mut stream = UnixStream::connect(&self.socket_path).ok()?;
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(1000)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(1000)));
         stream.write_all(payload.as_bytes()).ok()?;
 
         let mut reader = BufReader::new(stream);
@@ -479,7 +479,7 @@ impl MpvController {
         let info = parse_ytdlp_stream_json(&String::from_utf8_lossy(&out.stdout))?;
         if let Ok(serialized) = serde_json::to_string(&info) {
             self.cache
-                .put_stream_url(&track.id, serialized, Duration::from_secs(3600));
+                .put_stream_url(&track.id, serialized, Duration::from_secs(1200));
         }
         Ok(info)
     }
@@ -512,14 +512,14 @@ impl MpvController {
         }
         if let Some(ua) = info.user_agent {
             self.command(&[json!("set_property"), json!("user-agent"), json!(ua)]);
+        } else {
+            self.command(&[json!("set_property"), json!("user-agent"), json!("")]);
         }
-        if !info.headers.is_empty() {
-            self.command(&[
-                json!("set_property"),
-                json!("http-header-fields"),
-                json!(info.headers),
-            ]);
-        }
+        self.command(&[
+            json!("set_property"),
+            json!("http-header-fields"),
+            json!(info.headers),
+        ]);
         self.command(&[
             json!("set_property"),
             json!("force-media-title"),
@@ -536,14 +536,14 @@ impl MpvController {
         let info = self.resolve_stream_info(track)?;
         if let Some(ua) = info.user_agent {
             self.command(&[json!("set_property"), json!("user-agent"), json!(ua)]);
+        } else {
+            self.command(&[json!("set_property"), json!("user-agent"), json!("")]);
         }
-        if !info.headers.is_empty() {
-            self.command(&[
-                json!("set_property"),
-                json!("http-header-fields"),
-                json!(info.headers),
-            ]);
-        }
+        self.command(&[
+            json!("set_property"),
+            json!("http-header-fields"),
+            json!(info.headers),
+        ]);
         self.command(&[
             json!("set_property"),
             json!("force-media-title"),

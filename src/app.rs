@@ -207,6 +207,8 @@ pub struct App {
     pub was_playing: bool,
     pub play_gen: u64,
     pub play_loading: bool,
+    play_grace_ticks: usize,
+    consecutive_errors: usize,
     retried_current: bool,
     loading_ticks: usize,
     pub tick: usize,
@@ -280,6 +282,8 @@ impl App {
             was_playing: false,
             play_gen: 0,
             play_loading: false,
+            play_grace_ticks: 0,
+            consecutive_errors: 0,
             retried_current: false,
             loading_ticks: 0,
             tick: 0,
@@ -442,6 +446,7 @@ impl App {
         self.play_gen = self.play_gen.wrapping_add(1);
         let gen = self.play_gen;
         self.play_loading = true;
+        self.play_grace_ticks = 0;
         self.was_playing = false;
         self.retried_current = false;
         self.loading_ticks = 0;
@@ -891,6 +896,7 @@ impl App {
             BgEvent::PlayStarted { gen } => {
                 if gen == self.play_gen {
                     self.play_loading = false;
+                    self.play_grace_ticks = 25; // ~3s grace for mpv loadfile transition
                     self.loading_ticks = 0;
                 }
             }
@@ -903,14 +909,17 @@ impl App {
                     if let Some(track) = self.current_track.clone() {
                         self.retried_current = true;
                         self.play_loading = true;
+                        self.play_grace_ticks = 0;
                         self.loading_ticks = 0;
                         self.status_msg = format!("Retrying: {}", track.title);
                         self.emit(Effect::RetryTrack { gen, track });
                         return;
                     }
                 }
+                self.consecutive_errors = self.consecutive_errors.saturating_add(1);
                 self.status_msg = format!("Playback error: {err}");
-                if self.queue.len() > 1 {
+                // Cap consecutive auto-skips so a temporary outage never cascades through the queue
+                if self.queue.len() > 1 && self.consecutive_errors <= 1 {
                     self.play_next();
                 }
             }
@@ -933,6 +942,12 @@ impl App {
                 self.state = st;
                 if !st.idle && st.duration > 0.0 {
                     self.was_playing = true;
+                    self.play_grace_ticks = 0;
+                    self.consecutive_errors = 0;
+                    self.loading_ticks = 0;
+                } else if self.play_grace_ticks > 0 {
+                    // Ignore transient idle-active=true immediately after mpv loadfile
+                    self.play_grace_ticks -= 1;
                     self.loading_ticks = 0;
                 } else if self.was_playing && st.idle && self.current_track.is_some() {
                     self.was_playing = false;
@@ -941,19 +956,23 @@ impl App {
                 } else if !self.was_playing && st.idle {
                     if let Some(track) = self.current_track.clone() {
                         self.loading_ticks += 1;
-                        if self.loading_ticks >= 100 {
+                        if self.loading_ticks >= 250 {
                             self.loading_ticks = 0;
                             if !self.retried_current {
                                 self.retried_current = true;
                                 self.play_loading = true;
+                                self.play_grace_ticks = 0;
                                 self.status_msg = format!("Retrying: {}", track.title);
                                 self.emit(Effect::RetryTrack {
                                     gen: self.play_gen,
                                     track,
                                 });
-                            } else if self.queue.len() > 1 {
+                            } else {
+                                self.consecutive_errors = self.consecutive_errors.saturating_add(1);
                                 self.status_msg = format!("Skipped unplayable: {}", track.title);
-                                self.play_next();
+                                if self.queue.len() > 1 && self.consecutive_errors <= 1 {
+                                    self.play_next();
+                                }
                             }
                         }
                     }
