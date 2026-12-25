@@ -87,6 +87,72 @@ pub enum CollectionKind {
     Album,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AudioQuality {
+    Kbps96,
+    Kbps160,
+    #[default]
+    Best,
+}
+
+impl AudioQuality {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Kbps96 => "96 kbps",
+            Self::Kbps160 => "160 kbps",
+            Self::Best => "best",
+        }
+    }
+
+    pub fn from_setting(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "96" | "96 kbps" => Self::Kbps96,
+            "160" | "160 kbps" => Self::Kbps160,
+            _ => Self::Best,
+        }
+    }
+
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Kbps96 => Self::Kbps160,
+            Self::Kbps160 => Self::Best,
+            Self::Best => Self::Kbps96,
+        }
+    }
+
+    pub fn ytdlp_format(self) -> &'static str {
+        match self {
+            Self::Kbps96 => "bestaudio[abr<=96]/bestaudio/best",
+            Self::Kbps160 => "bestaudio[abr<=160]/bestaudio/best",
+            Self::Best => "bestaudio/best",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortColumn {
+    #[default]
+    Index,
+    Title,
+    Artist,
+    Time,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortOrder {
+    #[default]
+    Asc,
+    Desc,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioDevice {
+    pub id: String,
+    pub name: String,
+    pub label: String,
+    pub active: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CollectionItem {
     pub kind: CollectionKind,

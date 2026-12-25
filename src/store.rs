@@ -15,10 +15,18 @@ pub struct AppSettings {
     pub shuffle: bool,
     #[serde(default)]
     pub repeat: bool,
+    #[serde(default)]
+    pub repeat_one: bool,
+    #[serde(default = "default_quality")]
+    pub quality: String,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_quality() -> String {
+    "best".to_string()
 }
 
 impl Default for AppSettings {
@@ -28,6 +36,8 @@ impl Default for AppSettings {
             radio: true,
             shuffle: false,
             repeat: false,
+            repeat_one: false,
+            quality: default_quality(),
         }
     }
 }
@@ -59,7 +69,7 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T, private: bool) -> std
     }
     let body = serde_json::to_string_pretty(value)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
     fs::write(&tmp, body)?;
     if private {
         set_private_perms(&tmp);
@@ -520,6 +530,8 @@ mod tests {
             radio: false,
             shuffle: true,
             repeat: true,
+            repeat_one: false,
+            quality: "160 kbps".to_string(),
         };
         store.save_settings(&settings);
         let loaded = store.load_settings();

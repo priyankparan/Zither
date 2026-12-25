@@ -1,6 +1,18 @@
 use reqwest::Client;
 use serde_json::Value;
+use std::sync::OnceLock;
 use std::time::Duration;
+
+fn lyrics_http_client() -> &'static Client {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        Client::builder()
+            .user_agent("Zither/0.2 (https://github.com/priyankparan/Zither)")
+            .timeout(Duration::from_secs(8))
+            .build()
+            .unwrap_or_else(|_| Client::new())
+    })
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct LyricLine {
@@ -61,11 +73,7 @@ pub async fn fetch_lyrics(
     title: &str,
     duration_s: Option<u64>,
 ) -> Result<LyricsData, String> {
-    let client = Client::builder()
-        .user_agent("Zither/0.2 (https://github.com/priyankparan/Zither)")
-        .timeout(Duration::from_secs(8))
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let client = lyrics_http_client();
 
     let mut req = client
         .get("https://lrclib.net/api/get")

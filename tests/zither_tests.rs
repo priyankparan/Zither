@@ -1,4 +1,4 @@
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 use std::fs;
@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 use zither::app::{App, BgEvent, Effect, HomeRowKind, PlaylistFocus, PromptMode, View};
 use zither::cache::{CacheGuard, CacheManager};
 use zither::model::{
-    format_time, parse_artist_title, sanitize_text, truncate, Playlist, Track,
+    format_time, parse_artist_title, sanitize_text, truncate, Track,
 };
 use zither::player::{parse_amixer_output, parse_pct_volume, parse_wpctl_output, MpvController};
 use zither::store::LibraryStore;
@@ -252,8 +252,14 @@ fn test_searchable_query_history_modal_and_inline_recall() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut app = App::new(store.clone(), tx);
 
-    // Inline Up/Down recall in Search bar
+    // '/' opens inline list filter_mode; Esc closes it
     app.handle_key(key(KeyCode::Char('/')));
+    assert!(app.filter_mode);
+    app.handle_key(key(KeyCode::Esc));
+    assert!(!app.filter_mode);
+
+    // Ctrl+F opens Search bar input_mode for inline Up/Down recall
+    app.handle_key(ctrl('f'));
     assert!(app.input_mode);
     for c in "lofi".chars() {
         app.handle_key(key(KeyCode::Char(c)));
@@ -444,35 +450,25 @@ fn test_playlist_management_and_tui_rendering_with_help_button_click() {
     assert_eq!(app.tracks.len(), 1);
     assert_eq!(app.tracks[0].id, "t1");
 
-    // Render using ratatui TestBackend and verify Help button & mouse click
+    // Render using ratatui TestBackend and verify mockup top bar, playlists, and ? help key
     let backend = TestBackend::new(110, 30);
     let mut terminal = Terminal::new(backend).unwrap();
     terminal.draw(|f| ui::render(f, &mut app)).unwrap();
     let screen = buffer_text(&terminal);
-    assert!(screen.contains("[ ? Help ]"));
-    assert!(screen.contains("Playlists (2)"));
-    assert!(screen.contains("Night Drive"));
+    assert!(screen.contains("zither"));
+    assert!(screen.contains("? help"));
+    assert!(screen.contains("playlists  2"));
+    assert!(screen.contains("night drive"));
 
-    let bounds = app.help_btn_bounds.expect("help button bounds set");
-    app.handle_mouse(MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: bounds.x + 2,
-        row: bounds.y,
-        modifiers: KeyModifiers::NONE,
-    });
+    app.handle_key(key(KeyCode::Char('?')));
     assert!(app.show_help);
 
     terminal.draw(|f| ui::render(f, &mut app)).unwrap();
     let help_screen = buffer_text(&terminal);
-    assert!(help_screen.contains("Help — Keyboard Shortcuts"));
+    assert!(help_screen.contains("help — keyboard shortcuts"));
 
-    // Click again to close
-    app.handle_mouse(MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: bounds.x + 2,
-        row: bounds.y,
-        modifiers: KeyModifiers::NONE,
-    });
+    // Press '?' again to close
+    app.handle_key(key(KeyCode::Char('?')));
     assert!(!app.show_help);
 }
 
@@ -670,8 +666,8 @@ fn test_track_queue_enqueue_reorder_remove_and_render() {
     let mut terminal = Terminal::new(backend).unwrap();
     terminal.draw(|f| ui::render(f, &mut app)).unwrap();
     let screen = buffer_text(&terminal);
-    assert!(screen.contains("Track Queue (2 tracks · 0 upcoming)"));
-    assert!(screen.contains("NOW"));
+    assert!(screen.contains("queue  2 tracks · 0 upcoming"));
+    assert!(screen.contains("● "));
     assert!(screen.contains("Fourth Song"));
     assert!(screen.contains("K/J reorder"));
 
@@ -679,8 +675,8 @@ fn test_track_queue_enqueue_reorder_remove_and_render() {
     app.handle_key(key(KeyCode::Char('?')));
     terminal.draw(|f| ui::render(f, &mut app)).unwrap();
     let help_screen = buffer_text(&terminal);
-    assert!(help_screen.contains("Track Queue"));
-    assert!(help_screen.contains("Move queued track up / down"));
+    assert!(help_screen.contains("track queue"));
+    assert!(help_screen.contains("move queued track up / down"));
 
     // Empty queue state renders helpful instructions
     app.show_help = false;
@@ -688,7 +684,7 @@ fn test_track_queue_enqueue_reorder_remove_and_render() {
     app.current_index = None;
     terminal.draw(|f| ui::render(f, &mut app)).unwrap();
     let empty_screen = buffer_text(&terminal);
-    assert!(empty_screen.contains("Playback queue is empty"));
+    assert!(empty_screen.contains("playback queue is empty"));
 }
 
 #[test]
@@ -701,68 +697,86 @@ fn test_footer_shortcut_hint_bar_across_views_and_modes() {
     let backend = TestBackend::new(110, 30);
     let mut terminal = Terminal::new(backend).unwrap();
 
-    // Home view shows ? help, / search, q quit on the bottom footer row (y = 29)
+    // Home view shows mockup footer hints on the bottom row (y = 29)
     terminal.draw(|f| ui::render(f, &mut app)).unwrap();
     let home_screen = buffer_text(&terminal);
     let home_footer = home_screen.lines().last().unwrap_or("");
-    assert!(home_footer.contains("? help"));
-    assert!(home_footer.contains("/ search"));
+    assert!(home_footer.contains("space pause"));
+    assert!(home_footer.contains("n next"));
+    assert!(home_footer.contains("p prev"));
+    assert!(home_footer.contains("s shuffle"));
+    assert!(home_footer.contains("r repeat"));
+    assert!(home_footer.contains("/ filter"));
+    assert!(home_footer.contains("v volume"));
     assert!(home_footer.contains("q quit"));
+    assert!(home_footer.contains("? help"));
 
-    // Queue view surfaces ? help, / search, d delete
+    // Queue view surfaces the unified mockup footer and panel reorder/remove hint
     app.view = View::Queue;
     terminal.draw(|f| ui::render(f, &mut app)).unwrap();
     let queue_screen = buffer_text(&terminal);
     let queue_footer = queue_screen.lines().last().unwrap_or("");
     assert!(queue_footer.contains("? help"));
-    assert!(queue_footer.contains("/ search"));
-    assert!(queue_footer.contains("d delete"));
+    assert!(queue_footer.contains("/ filter"));
+    assert!(queue_screen.contains("d remove"));
 
-    // Playlists view surfaces ? help, / search, d delete, c create
+    // Playlists view keeps the unified mockup footer
     app.view = View::Playlists;
     terminal.draw(|f| ui::render(f, &mut app)).unwrap();
     let playlists_screen = buffer_text(&terminal);
     let playlists_footer = playlists_screen.lines().last().unwrap_or("");
     assert!(playlists_footer.contains("? help"));
-    assert!(playlists_footer.contains("/ search"));
-    assert!(playlists_footer.contains("d delete"));
-    assert!(playlists_footer.contains("c create"));
+    assert!(playlists_footer.contains("/ filter"));
+    assert!(playlists_footer.contains("q quit"));
 
-    // Tracks view surfaces ? help, / search, e/E queue/next
+    // Tracks view keeps the unified mockup footer
     app.view = View::Tracks;
     terminal.draw(|f| ui::render(f, &mut app)).unwrap();
     let tracks_screen = buffer_text(&terminal);
     let tracks_footer = tracks_screen.lines().last().unwrap_or("");
     assert!(tracks_footer.contains("? help"));
-    assert!(tracks_footer.contains("/ search"));
-    assert!(tracks_footer.contains("e/E queue/next"));
+    assert!(tracks_footer.contains("/ filter"));
+    assert!(tracks_footer.contains("s shuffle"));
 
     // Search input mode switches footer to search hints
     app.input_mode = true;
     terminal.draw(|f| ui::render(f, &mut app)).unwrap();
     let input_screen = buffer_text(&terminal);
     let input_footer = input_screen.lines().last().unwrap_or("");
-    assert!(input_footer.contains("Enter search"));
-    assert!(input_footer.contains("Esc cancel"));
+    assert!(input_footer.contains("enter search"));
+    assert!(input_footer.contains("↑/↓ history"));
+    assert!(input_footer.contains("esc cancel"));
     app.input_mode = false;
+
+    // Filter mode switches footer to filter hints
+    app.filter_mode = true;
+    terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+    let filter_screen = buffer_text(&terminal);
+    let filter_footer = filter_screen.lines().last().unwrap_or("");
+    assert!(filter_footer.contains("type filter"));
+    assert!(filter_footer.contains("esc clear"));
+    assert!(filter_footer.contains("enter done"));
+    app.filter_mode = false;
 
     // Volume mode switches footer to volume hints
     app.volume_mode = true;
     terminal.draw(|f| ui::render(f, &mut app)).unwrap();
     let vol_screen = buffer_text(&terminal);
     let vol_footer = vol_screen.lines().last().unwrap_or("");
-    assert!(vol_footer.contains("←/→ vol ±5%"));
+    assert!(vol_footer.contains("↑/↓ vol ±5%"));
     assert!(vol_footer.contains("m mute"));
+    assert!(vol_footer.contains("enter/esc done"));
     app.volume_mode = false;
 
-    // Narrow 80x24 terminal clips cleanly without wrapping or mid-word cutoff
+    // Narrow 80x24 terminal renders the mockup footer cleanly on one row
     let narrow_backend = TestBackend::new(80, 24);
     let mut narrow_terminal = Terminal::new(narrow_backend).unwrap();
     app.view = View::Queue;
     narrow_terminal.draw(|f| ui::render(f, &mut app)).unwrap();
     let narrow_screen = buffer_text(&narrow_terminal);
     let narrow_footer = narrow_screen.lines().last().unwrap_or("");
-    assert!(narrow_footer.contains("? help · / search · d delete"));
+    assert!(narrow_footer.contains("space pause · n next · p prev · s shuffle"));
+    assert!(narrow_footer.contains("/ filter"));
 }
 
 

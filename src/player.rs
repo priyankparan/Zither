@@ -1,5 +1,5 @@
 use crate::cache::CacheManager;
-use crate::model::Track;
+use crate::model::{AudioQuality, Track};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -10,6 +10,70 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+const IOS_USER_AGENT: &str = "com.google.ios.youtube/20.10.4";
+
+pub fn parse_innertube_player_audio(val: &Value, quality: AudioQuality) -> Result<StreamInfo, String> {
+    if let Some(status) = val.pointer("/playabilityStatus/status").and_then(Value::as_str) {
+        if status != "OK" {
+            let reason = val
+                .pointer("/playabilityStatus/reason")
+                .and_then(Value::as_str)
+                .unwrap_or(status);
+            return Err(format!("InnerTube status {status}: {reason}"));
+        }
+    }
+
+    let formats = val
+        .pointer("/streamingData/adaptiveFormats")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "InnerTube response missing adaptiveFormats".to_string())?;
+
+    let mut audio: Vec<(u64, &str)> = formats
+        .iter()
+        .filter_map(|f| {
+            let mime = f.get("mimeType").and_then(Value::as_str)?;
+            if !mime.starts_with("audio/") {
+                return None;
+            }
+            let url = f
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let bitrate = f.get("bitrate").and_then(Value::as_u64).unwrap_or(0);
+            Some((bitrate, url))
+        })
+        .collect();
+
+    if audio.is_empty() {
+        return Err("InnerTube response contained no playable audio URLs".to_string());
+    }
+
+    audio.sort_by_key(|(br, _)| *br);
+
+    let chosen = match quality {
+        AudioQuality::Kbps96 => audio
+            .iter()
+            .rev()
+            .find(|(br, _)| *br <= 96_000)
+            .copied()
+            .unwrap_or(audio[0]),
+        AudioQuality::Kbps160 => audio
+            .iter()
+            .rev()
+            .find(|(br, _)| *br <= 165_000)
+            .copied()
+            .unwrap_or(audio[0]),
+        AudioQuality::Best => *audio.last().unwrap(),
+    };
+
+    Ok(StreamInfo {
+        url: chosen.1.to_string(),
+        user_agent: Some(IOS_USER_AGENT.to_string()),
+        headers: Vec::new(),
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VolumeBackend {
@@ -209,9 +273,11 @@ pub fn write_system_volume(backend: Option<VolumeBackend>, volume: Option<u8>, m
 
 struct MpvInner {
     proc: Option<Child>,
+    ipc: Option<BufReader<UnixStream>>,
     volume: u8,
     muted: bool,
     normalize: bool,
+    quality: crate::model::AudioQuality,
     last_sys_poll: Option<Instant>,
 }
 
@@ -219,6 +285,7 @@ pub struct MpvController {
     socket_path: PathBuf,
     cache: CacheManager,
     system_backend: Option<VolumeBackend>,
+    has_pactl: bool,
     active_gen: AtomicU64,
     inner: Mutex<MpvInner>,
 }
@@ -274,12 +341,15 @@ impl MpvController {
             socket_path: sock,
             cache,
             system_backend: backend,
+            has_pactl: which_exists("pactl"),
             active_gen: AtomicU64::new(0),
             inner: Mutex::new(MpvInner {
                 proc: None,
+                ipc: None,
                 volume: 70,
                 muted: false,
                 normalize: false,
+                quality: crate::model::AudioQuality::Best,
                 last_sys_poll: None,
             }),
         };
@@ -390,6 +460,7 @@ impl MpvController {
 
     pub fn stop(&self) {
         if let Ok(mut g) = self.inner.lock() {
+            g.ipc = None;
             if let Some(mut child) = g.proc.take() {
                 let running = matches!(child.try_wait(), Ok(None));
                 if running {
@@ -407,66 +478,253 @@ impl MpvController {
                 }
             }
         }
+        if let Ok(mut g) = self.inner.lock() {
+            g.ipc = None;
+        }
         if self.socket_path.exists() {
             let _ = std::fs::remove_file(&self.socket_path);
         }
     }
 
-    fn command(&self, args: &[Value]) -> Option<Value> {
+    pub fn stop_playback(&self) {
+        self.command(&[json!("stop")]);
+    }
+
+    fn connect_ipc(&self) -> Option<BufReader<UnixStream>> {
         if !self.socket_path.exists() {
             return None;
         }
-        let payload = format!("{}\n", json!({ "command": args }));
-        let mut stream = UnixStream::connect(&self.socket_path).ok()?;
+        let stream = UnixStream::connect(&self.socket_path).ok()?;
         let _ = stream.set_read_timeout(Some(Duration::from_millis(1000)));
         let _ = stream.set_write_timeout(Some(Duration::from_millis(1000)));
-        stream.write_all(payload.as_bytes()).ok()?;
+        Some(BufReader::new(stream))
+    }
 
-        let mut reader = BufReader::new(stream);
+    fn command_once(&self, reader: &mut BufReader<UnixStream>, payload: &[u8], req_id: u64) -> Result<Option<Value>, ()> {
+        reader.get_mut().write_all(payload).map_err(|_| ())?;
+        reader.get_mut().flush().map_err(|_| ())?;
         let mut line = String::new();
-        for _ in 0..8 {
+        for _ in 0..32 {
             line.clear();
-            let n = reader.read_line(&mut line).ok()?;
+            let n = reader.read_line(&mut line).map_err(|_| ())?;
             if n == 0 {
-                break;
+                return Err(());
             }
             if let Ok(msg) = serde_json::from_str::<Value>(&line) {
-                if let Some(err) = msg.get("error").and_then(Value::as_str) {
-                    if err == "success" {
-                        return msg.get("data").cloned();
+                if msg.get("request_id").and_then(Value::as_u64) == Some(req_id) {
+                    if let Some(err) = msg.get("error").and_then(Value::as_str) {
+                        if err == "success" {
+                            return Ok(msg.get("data").cloned());
+                        }
+                        return Ok(None);
                     }
-                    return None;
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn command(&self, args: &[Value]) -> Option<Value> {
+        static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+        let req_id = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+        let payload = format!("{}\n", json!({ "command": args, "request_id": req_id }));
+        let mut g = self.inner.lock().ok()?;
+        for attempt in 0..2 {
+            if g.ipc.is_none() {
+                g.ipc = self.connect_ipc();
+            }
+            let Some(reader) = g.ipc.as_mut() else {
+                return None;
+            };
+            match self.command_once(reader, payload.as_bytes(), req_id) {
+                Ok(res) => return res,
+                Err(()) => {
+                    g.ipc = None;
+                    if attempt == 1 {
+                        return None;
+                    }
                 }
             }
         }
         None
     }
 
-    pub fn resolve_stream_info(&self, track: &Track) -> Result<StreamInfo, String> {
-        if let Some(cached) = self.cache.get_stream_url(&track.id) {
-            if let Ok(info) = serde_json::from_str::<StreamInfo>(&cached) {
-                return Ok(info);
-            }
-            if cached.starts_with("http") {
-                return Ok(StreamInfo {
-                    url: cached,
-                    user_agent: None,
-                    headers: Vec::new(),
-                });
-            }
+    pub fn set_quality(&self, q: crate::model::AudioQuality) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.quality = q;
         }
+    }
+
+    pub fn resolve_stream_info(&self, track: &Track) -> Result<StreamInfo, String> {
+        if let Some(cached) = self.cached_stream_info(&track.id) {
+            return Ok(cached);
+        }
+        let fmt = self.current_ytdlp_format();
         let out = Command::new("yt-dlp")
             .args([
                 "-f",
-                "bestaudio/best",
+                fmt,
                 "--dump-single-json",
                 "--no-playlist",
                 "--no-warnings",
-                "--no-cache-dir",
                 &track.url,
             ])
             .output()
             .map_err(|e| format!("Failed to run yt-dlp: {e}"))?;
+        self.finish_ytdlp_output(&track.id, out)
+    }
+
+    fn safe_track_id(track_id: &str) -> String {
+        track_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    }
+
+    fn is_cached_audio_file(path: &std::path::Path) -> bool {
+        std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 10_240)
+    }
+
+    fn find_cached_audio_file(&self, track_id: &str) -> Option<PathBuf> {
+        if track_id.is_empty() {
+            return None;
+        }
+        let safe_id = Self::safe_track_id(track_id);
+        let tmp = std::env::temp_dir();
+        for ext in ["webm", "m4a", "opus", "ogg"] {
+            let path = tmp.join(format!("zither-track-{safe_id}.{ext}"));
+            if Self::is_cached_audio_file(&path) {
+                self.cache.register_temp_path(path.clone());
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    fn visionos_format(&self) -> &'static str {
+        match self
+            .inner
+            .lock()
+            .map(|g| g.quality)
+            .unwrap_or(AudioQuality::Best)
+        {
+            AudioQuality::Kbps96 => "bestaudio[abr<=96][ext=webm]/bestaudio[abr<=96]/bestaudio",
+            AudioQuality::Kbps160 => "bestaudio[abr<=160][ext=webm]/bestaudio[abr<=160]/bestaudio",
+            AudioQuality::Best => "bestaudio[ext=webm]/bestaudio",
+        }
+    }
+
+    /// Cancellable async stream resolver:
+    /// 1. Reuses `/tmp/zither-track-<id>.{webm,m4a,opus,ogg}` (>10 KB) instantly if present.
+    /// 2. Downloads via `yt-dlp --ignore-config --extractor-args "youtube:player_client=visionos"`
+    ///    with `kill_on_drop(true)` so track skips kill stale downloads immediately.
+    /// 3. Registers the file with `CacheManager` for exit cleanup and returns the local path so
+    ///    `mpv` plays cleanly with zero HTTP 403 errors.
+    pub async fn resolve_stream_info_async(&self, track: &Track) -> Result<StreamInfo, String> {
+        if let Some(local) = self.find_cached_audio_file(&track.id) {
+            return Ok(StreamInfo {
+                url: local.to_string_lossy().into_owned(),
+                user_agent: None,
+                headers: Vec::new(),
+            });
+        }
+
+        let safe_id = Self::safe_track_id(&track.id);
+        let tmp = std::env::temp_dir();
+        for ext in ["webm", "m4a", "opus", "ogg", "webm.part", "m4a.part", "opus.part", "ogg.part"] {
+            self.cache
+                .register_temp_path(tmp.join(format!("zither-track-{safe_id}.{ext}")));
+        }
+
+        let fmt = self.visionos_format();
+        let output_tpl = tmp
+            .join(format!("zither-track-{safe_id}.%(ext)s"))
+            .to_string_lossy()
+            .into_owned();
+
+        let mut cmd = tokio::process::Command::new("yt-dlp");
+        cmd.args([
+            "--ignore-config",
+            "--extractor-args",
+            "youtube:player_client=visionos",
+            "-f",
+            fmt,
+            "--no-playlist",
+            "--no-warnings",
+            "-o",
+            &output_tpl,
+            &track.url,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+        let out = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to run yt-dlp: {e}"))?
+            .wait_with_output()
+            .await
+            .map_err(|e| format!("Failed to wait for yt-dlp: {e}"))?;
+
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let msg = err
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("yt-dlp failed to download audio");
+            return Err(msg.trim().to_string());
+        }
+
+        let local_path = self
+            .find_cached_audio_file(&track.id)
+            .ok_or_else(|| "yt-dlp finished but downloaded audio file was not found".to_string())?;
+        let local_info = StreamInfo {
+            url: local_path.to_string_lossy().into_owned(),
+            user_agent: None,
+            headers: Vec::new(),
+        };
+        if let Ok(serialized) = serde_json::to_string(&local_info) {
+            self.cache
+                .put_stream_url(&track.id, serialized, Duration::from_secs(14400));
+        }
+        Ok(local_info)
+    }
+
+    fn cached_stream_info(&self, track_id: &str) -> Option<StreamInfo> {
+        let cached = self.cache.get_stream_url(track_id)?;
+        if let Ok(info) = serde_json::from_str::<StreamInfo>(&cached) {
+            return Some(info);
+        }
+        if cached.starts_with("http") {
+            return Some(StreamInfo {
+                url: cached,
+                user_agent: None,
+                headers: Vec::new(),
+            });
+        }
+        None
+    }
+
+    fn current_ytdlp_format(&self) -> &'static str {
+        self.inner
+            .lock()
+            .map(|g| g.quality.ytdlp_format())
+            .unwrap_or("bestaudio/best")
+    }
+
+    fn finish_ytdlp_output(
+        &self,
+        track_id: &str,
+        out: std::process::Output,
+    ) -> Result<StreamInfo, String> {
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
             let msg = err
@@ -479,9 +737,69 @@ impl MpvController {
         let info = parse_ytdlp_stream_json(&String::from_utf8_lossy(&out.stdout))?;
         if let Ok(serialized) = serde_json::to_string(&info) {
             self.cache
-                .put_stream_url(&track.id, serialized, Duration::from_secs(1200));
+                .put_stream_url(track_id, serialized, Duration::from_secs(14400));
         }
         Ok(info)
+    }
+
+    pub fn invalidate_stream_cache(&self, track_id: &str) {
+        self.cache.invalidate_stream_url(track_id);
+    }
+
+    pub fn load_stream_for_gen(
+        &self,
+        gen: u64,
+        track: &Track,
+        info: StreamInfo,
+    ) -> Result<bool, String> {
+        if !self.is_active_gen(gen) {
+            return Ok(false);
+        }
+        self.start()?;
+        if !self.is_active_gen(gen) {
+            return Ok(false);
+        }
+        if let Some(ua) = info.user_agent {
+            self.command(&[json!("set_property"), json!("user-agent"), json!(ua)]);
+        } else {
+            self.command(&[json!("set_property"), json!("user-agent"), json!("")]);
+        }
+        self.command(&[
+            json!("set_property"),
+            json!("http-header-fields"),
+            json!(info.headers),
+        ]);
+        self.command(&[
+            json!("set_property"),
+            json!("force-media-title"),
+            json!(format!("{} - {}", track.artist, track.title)),
+        ]);
+        self.command(&[json!("loadfile"), json!(info.url), json!("replace")])
+            .ok_or_else(|| "mpv IPC failed to load stream".to_string())?;
+        self.command(&[json!("set_property"), json!("pause"), json!(false)]);
+
+        // Confirm mpv didn't immediately reject the stream and drop back to idle with no path
+        for _ in 0..8 {
+            std::thread::sleep(Duration::from_millis(120));
+            if !self.is_active_gen(gen) {
+                return Ok(false);
+            }
+            let idle = self
+                .command(&[json!("get_property"), json!("idle-active")])
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let path = self
+                .command(&[json!("get_property"), json!("path")])
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default();
+            if !idle && !path.is_empty() {
+                return Ok(true);
+            }
+            if idle && path.is_empty() {
+                return Err("mpv dropped back to idle (stream rejected or unreachable)".to_string());
+            }
+        }
+        Ok(true)
     }
 
     pub fn resolve_stream_url(&self, track: &Track) -> String {
@@ -528,6 +846,28 @@ impl MpvController {
         self.command(&[json!("loadfile"), json!(info.url), json!("replace")])
             .ok_or_else(|| "mpv IPC failed to load stream".to_string())?;
         self.command(&[json!("set_property"), json!("pause"), json!(false)]);
+
+        // Confirm mpv didn't immediately reject the stream and drop back to idle with no path
+        for _ in 0..8 {
+            std::thread::sleep(Duration::from_millis(120));
+            if !self.is_active_gen(gen) {
+                return Ok(false);
+            }
+            let idle = self
+                .command(&[json!("get_property"), json!("idle-active")])
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let path = self
+                .command(&[json!("get_property"), json!("path")])
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default();
+            if !idle && !path.is_empty() {
+                return Ok(true);
+            }
+            if idle && path.is_empty() {
+                return Err("mpv dropped back to idle (stream rejected or unreachable)".to_string());
+            }
+        }
         Ok(true)
     }
 
@@ -574,6 +914,73 @@ impl MpvController {
 
     pub fn seek(&self, seconds: i64) {
         self.command(&[json!("seek"), json!(seconds), json!("relative")]);
+    }
+
+    pub fn seek_start(&self) {
+        self.command(&[json!("seek"), json!(0), json!("absolute")]);
+        self.command(&[json!("set_property"), json!("pause"), json!(false)]);
+    }
+
+    pub fn list_audio_devices(&self) -> Vec<crate::model::AudioDevice> {
+        if !self.has_pactl {
+            return vec![crate::model::AudioDevice {
+                id: "0".to_string(),
+                name: "default".to_string(),
+                label: "desktop".to_string(),
+                active: true,
+            }];
+        }
+        let default_sink = Command::new("pactl")
+            .args(["get-default-sink"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+
+        let Ok(out) = Command::new("pactl")
+            .args(["list", "short", "sinks"])
+            .output()
+        else {
+            return vec![];
+        };
+        if !out.status.success() {
+            return vec![];
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| {
+                let mut cols = line.split_whitespace();
+                let id = cols.next()?.to_string();
+                let name = cols.next()?.to_string();
+                let active = name == default_sink;
+                let label = if name.starts_with("bluez_output.") {
+                    "bluetooth".to_string()
+                } else if name.contains("Speaker") || name.contains("analog") {
+                    "desktop".to_string()
+                } else if name.contains("hdmi") || name.contains("HDMI") {
+                    "hdmi".to_string()
+                } else {
+                    name.split('.').next().unwrap_or(&name).to_string()
+                };
+                Some(crate::model::AudioDevice {
+                    id,
+                    name,
+                    label,
+                    active,
+                })
+            })
+            .collect()
+    }
+
+    pub fn set_audio_device(&self, name: &str) -> bool {
+        if !self.has_pactl {
+            return false;
+        }
+        Command::new("pactl")
+            .args(["set-default-sink", name])
+            .status()
+            .is_ok_and(|s| s.success())
     }
 
     pub fn set_volume(&self, value: i32) -> u8 {
@@ -705,5 +1112,32 @@ mod tests {
     fn rejects_ytdlp_json_without_url() {
         let err = parse_ytdlp_stream_json(r#"{"title":"No URL"}"#).unwrap_err();
         assert!(err.contains("no playable stream URL"));
+    }
+
+    #[test]
+    fn parses_innertube_ios_audio_respecting_quality() {
+        let sample = json!({
+            "playabilityStatus": { "status": "OK" },
+            "streamingData": {
+                "adaptiveFormats": [
+                    { "mimeType": "video/mp4; codecs=\"avc1\"", "bitrate": 500000, "url": "https://example.com/v" },
+                    { "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 64000, "url": "https://example.com/a64" },
+                    { "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 160000, "url": "https://example.com/a160" },
+                    { "mimeType": "audio/mp4; codecs=\"mp4a\"", "bitrate": 256000, "url": "https://example.com/a256" }
+                ]
+            }
+        });
+        assert_eq!(
+            parse_innertube_player_audio(&sample, AudioQuality::Kbps96).unwrap().url,
+            "https://example.com/a64"
+        );
+        assert_eq!(
+            parse_innertube_player_audio(&sample, AudioQuality::Kbps160).unwrap().url,
+            "https://example.com/a160"
+        );
+        let best = parse_innertube_player_audio(&sample, AudioQuality::Best).unwrap();
+        assert_eq!(best.url, "https://example.com/a256");
+        assert_eq!(best.user_agent.as_deref(), Some(IOS_USER_AGENT));
+        assert!(best.headers.is_empty());
     }
 }

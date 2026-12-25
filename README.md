@@ -1,115 +1,155 @@
 # Zither
 
-Lightweight, ad-free monochrome terminal YouTube Music player written in Rust (`ratatui` + `tokio`), backed by YouTube Music InnerTube (`WEB_REMIX`), `yt-dlp`, `mpv`, and native MPRIS2 metadata for Last.fm (Pano Scrobbler) and Wayland shells.
+A fast, lightweight terminal YouTube Music player written in Rust (`ratatui` + `tokio`). Zither compiles to a single **~9 MB binary**, uses minimal memory, requires **zero Python**, and renders cleanly with your terminal's live theme palette and sage-teal accents.
 
-## Features
-- **Fast Monochrome TUI (`ratatui` + `crossterm`)** — sub-millisecond rendering, ~9.7 MiB RSS (`~72.6 MiB` total with `mpv`), inherits your terminal's color palette, includes clickable **`[ ? Help ]`** header button
-- **YouTube Music-Focused Search** — queries YouTube Music Songs directly via InnerTube `WEB_REMIX` (no login or account required), with `yt-dlp` fallback
-- **Local Library, Saved Tracks & Playlists** — keeps your saved songs, playlists, and playback history strictly local in `$XDG_DATA_HOME/zither`
-- **Endless Auto-Radio (`A`) & Up Next Suggestions** — playing a song from search queues only that track and automatically loads YouTube Music `RD` radio continuations; **Suggestions** on Home refreshes to match the currently playing track's YouTube Music "Up Next" feed
-- **Live Synced Lyrics (`L`)** — fetches `.lrc` / plain lyrics from `lrclib.net` and highlights active lines synced to playback
-- **Loudness Normalization (`N`)** — live toggle for `mpv`'s `dynaudnorm` filter, persisted across restarts alongside Shuffle, Repeat, and Auto-Radio
-- **Full Mouse & Scroll Support** — scroll lists, click to select/play in Home/Tracks/Queue/Playlists, and click the progress bar to seek
-- **Searchable Query History (`R` / `Ctrl+R`) & Local Filter (`Ctrl+F`)** — live-filtered past queries, `↑`/`↓` inline recall, and instant in-list jump filtering
-- **Track Queue Management (`Q`)** — enqueue (`e`) or play next (`E`), reorder (`K`/`J` or `[`/`]`), remove (`d`), clear upcoming (`C`), and save as a playlist (`S`)
-- **Resilient `mpv` IPC Playback** — resolves `yt-dlp` stream headers, retries stale cached URLs once automatically, and syncs volume (`v` / `m`) with `wpctl`, `pactl`, or `amixer`
-- **Built-in MPRIS2 (`org.mpris.MediaPlayer2.zither`)** — pure-Rust D-Bus (`zbus`) metadata (`Title`, `Artist`, `artUrl`, `Seek`) for scrobblers and desktop media widgets
-- **Clean Exit Cache Wipe** — removes `$XDG_CACHE_HOME/zither`, temporary `/tmp/zither-*` sockets/files, and in-memory stream caches on exit while preserving user data & `settings.json` in `$XDG_DATA_HOME/zither`
+It streams audio directly from YouTube Music via native InnerTube HTTP requests—resolving tracks in **~0.6s**—with `mpv` for playback, optional system audio integration, and built-in MPRIS2 metadata for desktop media widgets and scrobblers.
 
-## Requirements
-Before installing Zither, install the two runtime dependencies:
-- **`yt-dlp`** and **`mpv`** (for streaming and audio playback)
-- **Optional:** `wpctl`, `pactl`, or `amixer` for system volume sync, and a D-Bus user session for MPRIS2 media controls
+## Highlights
+
+- **Native InnerTube Playback** — Searches YouTube Music Songs via InnerTube `WEB_REMIX` and resolves playable audio streams directly via InnerTube `IOS` (`/youtubei/v1/player`), caching stream URLs for 4 hours. No login, account, or Python runtime required.
+- **Priority Playback & Instant Cancellation** — Switching tracks immediately aborts any in-flight stream resolution or prefetch task so the selected track always takes top priority.
+- **Minimalist TUI & Full Mouse Support** — Rounded slate-charcoal panels that inherit your terminal background, clickable top bar and sidebar navigation, inline table filtering, sortable columns (`#`, `title`, `artist`, `time`), and a seekable progress bar.
+- **Local Library & History** — Saved tracks (`liked songs`), playback `history`, playlists, and settings stay strictly local under `$XDG_DATA_HOME/zither`.
+- **Auto-Radio, Queue & Live Lyrics** — Endless `RD` radio continuations (`A`), full queue management (`Q`), and synced `.lrc` / plain lyrics via `lrclib.net` (`L`).
+- **System Audio & MPRIS2** — Syncs volume/mute and switches output devices via `wpctl`, `pactl`, or `amixer`, exposes `org.mpris.MediaPlayer2.zither` over D-Bus (`zbus`), and toggles `mpv` loudness normalization (`N`).
+- **Clean Exit** — Clears `$XDG_CACHE_HOME/zither` and temporary `/tmp/zither-*` sockets on exit while keeping your library and settings intact.
+
+## Dependencies
+
+- **Required:**
+  - [`mpv`](https://mpv.io/) — Audio playback backend
+- **Optional:**
+  - `yt-dlp` — Fallback stream resolver only (primary playback uses native InnerTube `IOS` HTTP requests, keeping RAM usage low and avoiding a Python dependency)
+  - `wpctl`, `pactl`, or `amixer` — System volume sync and audio output device switching
+  - D-Bus user session — MPRIS2 desktop media controls and scrobbling
 
 ### Install runtime dependencies
-Pick your Linux distribution:
 
 **Arch / Manjaro / EndeavourOS:**
 ```bash
-sudo pacman -S yt-dlp mpv
+sudo pacman -S mpv
+# Optional fallback & system audio tools:
+sudo pacman -S yt-dlp libpulse wireplumber
 ```
 
 **Ubuntu / Debian / Pop!_OS / Mint:**
 ```bash
-sudo apt update && sudo apt install -y mpv yt-dlp
+sudo apt update && sudo apt install -y mpv
+# Optional fallback:
+sudo apt install -y yt-dlp
 ```
-*(Note: If your distro's `yt-dlp` package is outdated and playback fails, update it with `pipx install yt-dlp` or download the latest binary from the [yt-dlp releases](https://github.com/yt-dlp/yt-dlp/releases).)*
 
 **Fedora:**
 ```bash
-sudo dnf install -y mpv yt-dlp
+sudo dnf install -y mpv
+# Optional fallback:
+sudo dnf install -y yt-dlp
 ```
 
-## Install & Run
+## Interface Overview
 
-### Option A: Download a prebuilt release (easiest — no Rust needed)
-Download `zither-linux-x86_64.tar.gz` from the [latest GitHub Release](https://github.com/priyankparan/Zither/releases/latest), extract it, and run `./install.sh`:
-```bash
-tar -xzf zither-linux-x86_64.tar.gz
-cd zither-linux-x86_64
-./install.sh
-```
+- **Top bar** — Displays the `zither` title and version alongside clickable status toggles:
+  - `[ online ]` / `[ offline ]` — Toggle offline mode
+  - `[ best ]` — Cycle audio quality preset (`96 kbps` → `160 kbps` → `best`)
+  - `[ desktop ]` — Open the audio output device switcher
+- **Left sidebar** — Compact navigation panel:
+  - `home` — Command and navigation hub with library counts and keybind quick-reference
+  - `search` — Jump to YouTube Music search (`Ctrl+F`)
+  - `library` — `liked songs` and `history`
+  - `playlists` — Quick access to your saved playlists
+  - `devices` — Active audio output device
+- **Center panel** — Single rounded panel adapting to the active view (`home` command hub, sortable track table for search results / liked songs / history / playlists, `queue`, `playlists` manager, or synced `lyrics`).
+- **Now Playing bar** — Bottom transport dock with `|◀  [▶]  ▶|` / `|◀  [⏸]  ▶|` controls, clickable seek progress bar, subtle playing visualizer, `vol`, `shuffle`, and 3-state `repeat` (`off` → `repeat` → `repeat¹`).
 
-Then launch Zither from any terminal:
-```bash
-zither
-```
+## Installation
 
-### Option B: Build from source
+### Option A: Build from source with `install.sh` (Recommended)
+
 Install `git`, a C compiler (`base-devel` / `build-essential` / `gcc`), and Rust (`cargo`):
+
 ```bash
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 source "$HOME/.cargo/env"
 ```
 
-Then clone and run `./install.sh`:
+Clone the repository and run the installer:
+
 ```bash
 git clone https://github.com/priyankparan/Zither.git
 cd Zither
 ./install.sh
 ```
 
-> **Getting `zither: command not found`?**
-> Make sure `~/.local/bin` is in your `PATH` by adding this line to `~/.bashrc` or `~/.zshrc`, then restarting your terminal:
-> ```bash
-> export PATH="$HOME/.local/bin:$PATH"
-> ```
+### Option B: Install directly with Cargo
 
-### Option C: Install directly with Cargo
 ```bash
 cargo install --git https://github.com/priyankparan/Zither.git
 ```
 
-### Updating & Uninstalling
-- If installed from a release tarball, download the new tarball and run `./install.sh`.
-- If built from a cloned repo, run `git pull && ./install.sh`.
-- To uninstall:
+### Option C: Manual release build
+
 ```bash
-./uninstall.sh          # keeps playlists/history in ~/.local/share/zither
-./uninstall.sh --purge  # removes everything including user data
+cargo build --release
+install -m 755 target/release/zither ~/.local/bin/zither
 ```
 
-### CLI Usage
+> If `zither: command not found` appears, add `~/.local/bin` to your `PATH`:
+> ```bash
+> export PATH="$HOME/.local/bin:$PATH"
+> ```
+
+## Usage
+
 ```bash
-zither                 # Launch TUI
-zither <query|url>     # Launch and search or load a playlist immediately
-zither --search <q>    # Launch and search YouTube Music
+zither                 # Launch the TUI
+zither <query|url>     # Launch and search YouTube Music or load a playlist URL
+zither --search <q>    # Launch directly into a YouTube Music search
 ```
 
 ## Keybinds
-- `?` — Toggle Help overlay (or click `[ ? Help ]`)
-- `/` or `s` — Search YouTube Music or paste playlist URL (`↑`/`↓` recalls past queries)
-- `Ctrl+F` — Filter/jump within Tracks, Queue, or Playlists (`Ctrl+N` next match, `Esc` clear)
-- `R` or `Ctrl+R` — Open searchable query history modal
-- `H` / `t` / `Q` / `P` / `L` — Switch between Home, Tracks, Queue, Playlists, and Lyrics (`Tab` switches panes or toggles Tracks/Queue)
-- `j` / `k` or `↑` / `↓` — Move selection
-- `Enter` — Play track / activate playlist / launch Mix
-- `e` / `E` — Enqueue track at end / insert as Play Next
-- `K` / `J` or `[` / `]` — Move queued song up / down (`Shift+↑` / `Shift+↓` also supported)
-- `d` / `C` — Remove selected queued song / clear upcoming queue (or delete playlist item in Playlists)
-- `b` — Save / unsave track locally
-- `c` / `S` / `a` — Create playlist, save queue as playlist, add track to playlist
-- `Space` / `n` / `p` / `←` / `→` — Play/Pause, Next, Previous, Seek ±5s
-- `v` / `m` / `+` / `-` — Interactive volume slider, Mute toggle, Volume ±5%
-- `r` / `l` / `A` / `N` — Toggle Shuffle, Repeat, Auto-Radio, Loudness Normalization
-- `q` — Quit & clear all caches
+
+| Key | Action |
+| --- | --- |
+| `Ctrl+F` | Search YouTube Music or paste a playlist/track URL |
+| `/` | Filter the current track list inline |
+| `Space` | Play / Pause |
+| `n` / `p` | Next track / Previous track |
+| `←` / `→` | Seek `-5s` / `+5s` |
+| `s` | Toggle shuffle |
+| `r` | Cycle repeat (`off` → `one` → `all`) |
+| `0` | Replay current track from `00:00` |
+| `v` | Enter volume mode (`↑`/`↓` or `←`/`→` adjust ±5%) |
+| `m` / `+` / `-` | Toggle mute / Volume ±5% (system-synced) |
+| `j` / `k` or `↑` / `↓` | Move selection down / up |
+| `Enter` | Play selected track or open selected playlist |
+| `H` / `t` / `Q` / `P` / `L` | Switch to Home, Tracks, Queue, Playlists, or Lyrics |
+| `e` / `E` | Add track to queue / play next |
+| `K` / `J` or `[` / `]` | Reorder track in queue |
+| `d` / `C` | Remove selected item / clear upcoming queue |
+| `b` | Save / unsave track to `liked songs` |
+| `c` / `S` / `a` | Create playlist / save queue as playlist / add track to playlist |
+| `R` / `Ctrl+R` | Open searchable query history modal |
+| `A` / `N` | Toggle auto-radio / loudness normalization |
+| `?` | Toggle help overlay |
+| `q` | Quit and clear temporary caches |
+
+## Updating
+
+From a cloned repository:
+
+```bash
+git pull && ./install.sh
+```
+
+Or if installed via `cargo install`:
+
+```bash
+cargo install --git https://github.com/priyankparan/Zither.git --force
+```
+
+## Uninstalling
+
+```bash
+./uninstall.sh          # Remove binary, keep library/settings in ~/.local/share/zither
+./uninstall.sh --purge  # Remove binary and all local Zither data
+```

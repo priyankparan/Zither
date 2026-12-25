@@ -1,97 +1,217 @@
-use crate::app::{App, HomeRow, HomeRowKind, PlaylistFocus, PromptMode, View};
+use crate::app::{App, PlaylistFocus, PromptMode, SearchTab, View};
 use crate::lyrics::{active_lyric_index, LyricsData};
-use crate::model::{format_time, pad_right, sanitize_text, truncate, Track};
+use crate::model::{
+    format_time, pad_right, sanitize_text, truncate, SortColumn, SortOrder, Track,
+};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
-const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+// Inherit Kitty's live theme background seamlessly (no color seam!)
+const COL_BG: Color = Color::Reset;
+const COL_PANEL: Color = Color::Reset;
+const COL_ROW_ACTIVE: Color = Color::Rgb(34, 42, 48); // #222a30
+const COL_BORDER: Color = Color::Rgb(58, 66, 76);
+const COL_BORDER_DIM: Color = Color::Rgb(42, 48, 56);
+const COL_TEXT: Color = Color::Reset;
+const COL_MUTED: Color = Color::Rgb(126, 136, 146);
+const COL_ACCENT: Color = Color::Rgb(134, 193, 179); // #86c1b3 sage-teal
+const COL_DANGER: Color = Color::Rgb(235, 140, 140);
+
+const VIZ_FRAMES: &[&str] = &["▁▂▃▂▅▃▂▁", "▂▅▃▅▂▆▃▂", "▃▂▆▃▅▂▅▃", "▁▃▅▆▃▅▂▁", "▂▆▂▃▆▃▅▂"];
 
 fn box_block<'a>(title: String, active: bool) -> Block<'a> {
     let border_style = if active {
-        Style::default().fg(Color::Reset)
+        Style::default().fg(COL_BORDER)
     } else {
-        Style::default().add_modifier(Modifier::DIM)
+        Style::default().fg(COL_BORDER_DIM)
     };
     let title_style = if active {
-        Style::default().add_modifier(Modifier::BOLD)
+        Style::default().fg(COL_TEXT).add_modifier(Modifier::BOLD)
     } else {
-        Style::default().add_modifier(Modifier::BOLD | Modifier::DIM)
+        Style::default().fg(COL_MUTED).add_modifier(Modifier::BOLD)
     };
     let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(border_style);
+        .border_style(border_style)
+        .style(Style::default().bg(COL_PANEL).fg(COL_TEXT));
     if !title.is_empty() {
         block = block.title(Span::styled(format!(" {title} "), title_style));
     }
     block
 }
 
-fn format_volume_slider(volume: u8, muted: bool, volume_mode: bool, bar_w: usize) -> String {
-    let vol = volume.min(100);
-    let prefix = if volume_mode { "▸ " } else { "" };
-    if muted {
-        let track = "░".repeat(bar_w);
-        return format!("{prefix}MUTE [{track}] {vol:>3}%");
-    }
-    let track = if vol == 0 {
-        "─".repeat(bar_w)
+fn format_total_duration(total_secs: u64) -> String {
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    if hours > 0 {
+        format!("{hours}h {mins:02}m")
+    } else if mins > 0 {
+        format!("{mins}m {secs:02}s")
     } else {
-        let pos = ((vol as f64 / 100.0) * (bar_w.saturating_sub(1) as f64))
-            .round()
-            .clamp(0.0, bar_w.saturating_sub(1) as f64) as usize;
-        format!(
-            "{}●{}",
-            "━".repeat(pos),
-            "─".repeat(bar_w.saturating_sub(pos + 1))
-        )
-    };
-    format!("{prefix}VOL [{track}] {vol:>3}%")
+        format!("{secs}s")
+    }
+}
+
+fn format_count(n: usize) -> String {
+    let s = n.to_string();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
+}
+
+fn display_width(s: &str) -> usize {
+    Span::raw(s).width()
+}
+
+fn track_total_seconds<'a>(tracks: impl IntoIterator<Item = &'a Track>) -> u64 {
+    tracks.into_iter().filter_map(|t| t.duration).sum()
+}
+
+fn track_time_label(t: &Track) -> String {
+    match t.duration {
+        Some(d) if d > 0 => format_time(d as f64),
+        _ => "--:--".to_string(),
+    }
+}
+
+fn sort_tracks<T>(items: &mut Vec<(T, &Track)>, col: SortColumn, order: SortOrder) {
+    match col {
+        SortColumn::Index => {
+            if order == SortOrder::Desc {
+                items.reverse();
+            }
+        }
+        SortColumn::Title => {
+            items.sort_by_cached_key(|a| a.1.title.to_lowercase());
+            if order == SortOrder::Desc {
+                items.reverse();
+            }
+        }
+        SortColumn::Artist => {
+            items.sort_by_cached_key(|a| a.1.artist.to_lowercase());
+            if order == SortOrder::Desc {
+                items.reverse();
+            }
+        }
+        SortColumn::Time => {
+            items.sort_by_key(|a| a.1.duration.unwrap_or(0));
+            if order == SortOrder::Desc {
+                items.reverse();
+            }
+        }
+    }
+}
+
+fn matches_filter(t: &Track, filter_lc: &str) -> bool {
+    if filter_lc.is_empty() {
+        return true;
+    }
+    t.title.to_lowercase().contains(filter_lc) || t.artist.to_lowercase().contains(filter_lc)
+}
+
+fn sort_arrow(active_col: SortColumn, col: SortColumn, order: SortOrder) -> &'static str {
+    if active_col != col {
+        ""
+    } else if order == SortOrder::Asc {
+        " ↑"
+    } else {
+        " ↓"
+    }
 }
 
 pub fn render(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
+    frame.render_widget(
+        Block::default().style(Style::default().bg(COL_BG).fg(COL_TEXT)),
+        area,
+    );
     if area.height < 10 || area.width < 40 {
         frame.render_widget(
-            Paragraph::new("Terminal too small").style(Style::default().add_modifier(Modifier::DIM)),
+            Paragraph::new("Terminal too small").style(Style::default().fg(COL_MUTED)),
             area,
         );
         return;
     }
 
+    // Clear per-frame click bounds
+    app.logo_btn_bounds = None;
+    app.online_btn_bounds = None;
+    app.quality_btn_bounds = None;
+    app.device_btn_bounds = None;
+    app.sidebar_item_bounds.clear();
+    app.filter_bounds = None;
+    app.col_header_bounds.clear();
+    app.np_title_bounds = None;
+    app.replay_btn_bounds = None;
+    app.vol_btn_bounds = None;
+    app.viz_btn_bounds = None;
+
     let footer_h = if area.height >= 11 { 1 } else { 0 };
-    let chunks = Layout::default()
+    let v_chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),
-            Constraint::Length(3),
-            Constraint::Min(2),
+            Constraint::Min(4),
             Constraint::Length(4),
             Constraint::Length(footer_h),
         ])
         .split(area);
 
-    render_header(frame, app, chunks[0]);
-    render_search_box(frame, app, chunks[1]);
+    render_top_bar(frame, app, v_chunks[0]);
 
-    app.list_bounds = Some(chunks[2]);
+    // Main horizontal split: Left Sidebar + Center Pane
+    let show_sidebar = area.width >= 68;
+    let main_area = if show_sidebar {
+        let h_chunks = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(23), Constraint::Min(24)])
+            .split(v_chunks[1]);
+        render_sidebar(frame, app, h_chunks[0]);
+        h_chunks[1]
+    } else {
+        v_chunks[1]
+    };
+
+    // Optional inline search bar at top of center pane when typing search
+    let center_body = if app.input_mode {
+        let sc = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(3), Constraint::Min(2)])
+            .split(main_area);
+        render_search_box(frame, app, sc[0]);
+        sc[1]
+    } else {
+        main_area
+    };
+
+    app.list_bounds = Some(center_body);
     match app.view {
-        View::Home => render_home(frame, app, chunks[2]),
-        View::Tracks => render_tracks(frame, app, chunks[2]),
-        View::Playlists => render_playlists(frame, app, chunks[2]),
-        View::Queue => render_queue(frame, app, chunks[2]),
-        View::Lyrics => render_lyrics(frame, app, chunks[2]),
+        View::Home => render_home(frame, app, center_body),
+        View::Tracks => render_tracks(frame, app, center_body),
+        View::Playlists => render_playlists(frame, app, center_body),
+        View::Queue => render_queue(frame, app, center_body),
+        View::Lyrics => render_lyrics(frame, app, center_body),
     }
 
-    render_now_playing(frame, app, chunks[3]);
+    render_mockup_now_playing(frame, app, v_chunks[2]);
     if footer_h > 0 {
-        render_footer(frame, app, chunks[4]);
+        render_mockup_footer(frame, app, v_chunks[3]);
     }
 
-    if app.show_help {
+    if app.devices_modal_open {
+        render_devices_modal(frame, app, area);
+    } else if app.show_help {
         render_help_modal(frame, app, area);
     } else if app.history_modal_open {
         render_history_modal(frame, app, area);
@@ -102,220 +222,410 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     }
 }
 
-fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
-    if app.show_help {
-        return vec![("j/k", "scroll"), ("?", "close"), ("Esc", "close")];
+fn render_top_bar(frame: &mut Frame, app: &mut App, area: Rect) {
+    let logo_txt = " zither";
+    let dots_txt = " ··:";
+    let ver_txt = concat!(" v", env!("CARGO_PKG_VERSION"));
+    let left_len = display_width(logo_txt) + display_width(dots_txt) + display_width(ver_txt);
+    app.logo_btn_bounds = Some(Rect::new(area.x, area.y, (left_len as u16).min(area.width), 1));
+
+    let net_label = if app.offline_mode {
+        "[ offline ]"
+    } else {
+        "[ online ]"
+    };
+    let qual_label = format!("[ {} ]", app.quality.label());
+    let dev_label = format!("[ {} ]", app.active_device_label());
+    let sep = " · ";
+    let net_w = display_width(net_label);
+    let sep_w = display_width(sep);
+    let qual_w = display_width(&qual_label);
+    let dev_w = display_width(&dev_label);
+    let right_len = net_w + sep_w + qual_w + sep_w + dev_w + 1;
+
+    let area_right = area.right();
+    let gap = (area.width as usize).saturating_sub(left_len + right_len);
+    let mut rx = area.x.saturating_add((left_len + gap) as u16);
+    if rx < area_right {
+        app.online_btn_bounds = Some(Rect::new(rx, area.y, (net_w as u16).min(area_right - rx), 1));
     }
-    if app.history_modal_open {
-        return vec![
-            ("Enter", "run"),
-            ("↑/↓", "select"),
-            ("Ctrl+D", "delete"),
-            ("Esc", "close"),
-        ];
+    rx = rx.saturating_add((net_w + sep_w) as u16);
+    if rx < area_right {
+        app.quality_btn_bounds = Some(Rect::new(rx, area.y, (qual_w as u16).min(area_right - rx), 1));
     }
-    if app.add_picker_open {
-        return vec![("j/k", "move"), ("Enter", "add"), ("Esc", "cancel")];
-    }
-    if app.prompt_mode.is_some() {
-        return vec![("Enter", "confirm"), ("Ctrl+U", "clear"), ("Esc", "cancel")];
-    }
-    if app.input_mode {
-        return vec![
-            ("Enter", "search"),
-            ("↑/↓", "history"),
-            ("Ctrl+R", "query log"),
-            ("Ctrl+U", "clear"),
-            ("Esc", "cancel"),
-        ];
-    }
-    if app.volume_mode {
-        return vec![
-            ("←/→", "vol ±5%"),
-            ("0-9", "preset"),
-            ("m", "mute"),
-            ("Space", "play/pause"),
-            ("Esc", "done"),
-        ];
+    rx = rx.saturating_add((qual_w + sep_w) as u16);
+    if rx < area_right {
+        app.device_btn_bounds = Some(Rect::new(rx, area.y, (dev_w as u16).min(area_right - rx), 1));
     }
 
-    match app.view {
-        View::Home => vec![
-            ("?", "help"),
-            ("/", "search"),
-            ("Enter", "play"),
-            ("L", "lyrics"),
-            ("b", "save"),
-            ("e", "queue"),
-            ("R", "history"),
-            ("Q", "queue"),
-            ("P", "playlists"),
-            ("q", "quit"),
-        ],
-        View::Tracks => vec![
-            ("?", "help"),
-            ("/", "search"),
-            ("Enter", "play"),
-            ("e/E", "queue/next"),
-            ("b", "save"),
-            ("a", "add playlist"),
-            ("Q", "queue"),
-            ("P", "playlists"),
-            ("H", "home"),
-            ("q", "quit"),
-        ],
-        View::Queue => vec![
-            ("?", "help"),
-            ("/", "search"),
-            ("d", "delete"),
-            ("K/J", "reorder"),
-            ("C", "clear"),
-            ("Enter", "play"),
-            ("S", "save"),
-            ("t", "tracks"),
-            ("H", "home"),
-            ("q", "quit"),
-        ],
-        View::Playlists => vec![
-            ("?", "help"),
-            ("/", "search"),
-            ("d", "delete"),
-            ("c", "create"),
-            ("Enter", "play"),
-            ("Tab", "pane"),
-            ("a", "add"),
-            ("Q", "queue"),
-            ("H", "home"),
-            ("q", "quit"),
-        ],
-        View::Lyrics => vec![
-            ("?", "help"),
-            ("Space", "pause"),
-            ("n/p", "next/prev"),
-            ("←/→", "seek"),
-            ("A", "radio"),
-            ("L", "close"),
-            ("H", "home"),
-            ("q", "quit"),
-        ],
-    }
+    let net_color = if app.offline_mode {
+        COL_DANGER
+    } else {
+        COL_ACCENT
+    };
+    let line = Line::from(vec![
+        Span::styled(
+            logo_txt,
+            Style::default().fg(COL_TEXT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            dots_txt,
+            Style::default().fg(COL_ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(ver_txt, Style::default().fg(COL_MUTED)),
+        Span::raw(" ".repeat(gap)),
+        Span::styled(net_label, Style::default().fg(net_color)),
+        Span::styled(sep, Style::default().fg(COL_MUTED)),
+        Span::styled(qual_label, Style::default().fg(COL_TEXT)),
+        Span::styled(sep, Style::default().fg(COL_MUTED)),
+        Span::styled(dev_label, Style::default().fg(COL_TEXT)),
+        Span::raw(" "),
+    ]);
+    frame.render_widget(
+        Paragraph::new(line).style(Style::default().bg(COL_BG)),
+        area,
+    );
 }
 
-fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
-    let max_w = area.width as usize;
-    if max_w < 10 {
-        return;
+fn render_sidebar(frame: &mut Frame, app: &mut App, area: Rect) {
+    let block = box_block(String::new(), true);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let mut rows: Vec<(String, Line)> = Vec::new();
+    let active_pl = app.active_playlist_name.as_deref().unwrap_or("");
+
+    let nav_line = |label: &str, active: bool| {
+        if active {
+            Line::from(vec![
+                Span::styled("● ", Style::default().fg(COL_ACCENT)),
+                Span::styled(
+                    label.to_string(),
+                    Style::default().fg(COL_TEXT).add_modifier(Modifier::BOLD),
+                ),
+            ])
+        } else {
+            Line::from(Span::styled(
+                format!("  {label}"),
+                Style::default().fg(COL_MUTED),
+            ))
+        }
+    };
+
+    rows.push(("home".to_string(), nav_line("home", app.view == View::Home)));
+    rows.push(("search".to_string(), nav_line("search", app.input_mode)));
+    rows.push((String::new(), Line::from("")));
+    rows.push((
+        String::new(),
+        Line::from(Span::styled(
+            "library",
+            Style::default().fg(COL_MUTED).add_modifier(Modifier::DIM),
+        )),
+    ));
+    rows.push((
+        "liked".to_string(),
+        nav_line(
+            "liked songs",
+            app.view == View::Tracks && active_pl.eq_ignore_ascii_case("liked songs"),
+        ),
+    ));
+    rows.push((
+        "history".to_string(),
+        nav_line(
+            "history",
+            app.view == View::Tracks && active_pl.eq_ignore_ascii_case("history"),
+        ),
+    ));
+
+    let playlists = app.store.playlists();
+    if !playlists.is_empty() {
+        rows.push((String::new(), Line::from("")));
+        rows.push((
+            String::new(),
+            Line::from(Span::styled(
+                "playlists",
+                Style::default().fg(COL_MUTED).add_modifier(Modifier::DIM),
+            )),
+        ));
+        for pl in playlists.iter().take(6) {
+            let short = truncate(&pl.name.to_lowercase(), inner.width.saturating_sub(4) as usize);
+            let is_act = app.view == View::Tracks && active_pl == pl.name;
+            rows.push((format!("playlist:{}", pl.name), nav_line(&short, is_act)));
+        }
     }
 
-    let hints = footer_hints(app);
-    let mut spans = vec![Span::raw(" ")];
-    let mut used = 1usize;
+    rows.push((String::new(), Line::from("")));
+    rows.push((
+        String::new(),
+        Line::from(Span::styled(
+            "devices",
+            Style::default().fg(COL_MUTED).add_modifier(Modifier::DIM),
+        )),
+    ));
+    let dev_lbl = app.active_device_label();
+    rows.push((
+        "devices".to_string(),
+        Line::from(vec![
+            Span::styled("● ", Style::default().fg(COL_ACCENT)),
+            Span::styled(
+                truncate(&dev_lbl, inner.width.saturating_sub(4) as usize),
+                Style::default().fg(COL_ACCENT),
+            ),
+        ]),
+    ));
 
-    for (idx, (key, label)) in hints.into_iter().enumerate() {
-        let sep = if idx == 0 { "" } else { " · " };
-        let needed = sep.chars().count() + key.chars().count() + 1 + label.chars().count();
-        if used + needed > max_w.saturating_sub(1) {
-            break;
+    let max_rows = inner.height as usize;
+    let mut lines: Vec<Line> = Vec::new();
+    for (idx, (target, line)) in rows.into_iter().take(max_rows).enumerate() {
+        if !target.is_empty() {
+            app.sidebar_item_bounds.push((
+                Rect::new(inner.x, inner.y + idx as u16, inner.width, 1),
+                target,
+            ));
         }
-        if !sep.is_empty() {
-            spans.push(Span::styled(sep, Style::default().add_modifier(Modifier::DIM)));
-        }
-        spans.push(Span::styled(
-            key,
-            Style::default().add_modifier(Modifier::BOLD),
-        ));
-        spans.push(Span::styled(
-            format!(" {label}"),
-            Style::default().add_modifier(Modifier::DIM),
-        ));
-        used += needed;
+        lines.push(line);
     }
-
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(COL_PANEL)),
+        inner,
+    );
 }
 
-fn render_header(frame: &mut Frame, app: &mut App, area: Rect) {
-    let spinner = if app.searching {
-        SPINNER[app.tick % SPINNER.len()]
+fn render_mockup_now_playing(frame: &mut Frame, app: &mut App, area: Rect) {
+    let block = box_block(String::new(), true);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    app.progress_bounds = None;
+    app.play_btn_bounds = None;
+    app.prev_btn_bounds = None;
+    app.replay_btn_bounds = None;
+    app.next_btn_bounds = None;
+    app.repeat_btn_bounds = None;
+    app.shuffle_btn_bounds = None;
+
+    let iw = inner.width as usize;
+    let viz_str = if app.current_track.is_some() && !app.state.paused && !app.state.idle {
+        VIZ_FRAMES[app.tick % VIZ_FRAMES.len()]
     } else {
-        "♪"
+        "········"
     };
-    let mut left_hdr = format!(" {spinner}  Zither");
-    if let Some(pl_name) = &app.active_playlist_name {
-        left_hdr.push_str(&format!("  [{}]", sanitize_text(pl_name)));
-    }
+    let viz_w = display_width(viz_str);
 
-    let mut flags = vec![app.view.as_upper()];
-    if app.shuffle {
-        flags.push("SHUF");
-    }
-    if app.repeat {
-        flags.push("REP");
-    }
-    if app.radio {
-        flags.push("RADIO");
-    }
-    if app.normalize {
-        flags.push("NORM");
-    }
-    if app.state.muted {
-        flags.push("MUTE");
-    }
-    if app.state.system_synced {
-        flags.push("SYS");
-    }
-    if app.volume_mode {
-        flags.push("VOL");
-    }
-
-    let help_btn = "[ ? Help ]";
-    let status_s = format!("[{}] ", flags.join(" · "));
-
-    let w = area.width as usize;
-    let btn_w = help_btn.chars().count();
-    let btn_x = w.saturating_sub(btn_w + 1);
-    let status_w = status_s.chars().count();
-    let status_x = btn_x.saturating_sub(status_w);
-
-    app.help_btn_bounds = Some(Rect {
-        x: area.x + btn_x as u16,
-        y: area.y,
-        width: btn_w as u16,
-        height: 1,
-    });
-
-    let left_clipped = truncate(&left_hdr, status_x.saturating_sub(1));
-    let mut spans = vec![Span::styled(
-        left_clipped.clone(),
-        Style::default().add_modifier(Modifier::BOLD),
-    )];
-
-    let used_left = left_clipped.chars().count();
-    if status_x > used_left {
-        spans.push(Span::raw(" ".repeat(status_x - used_left)));
-        spans.push(Span::styled(
-            status_s,
-            Style::default().add_modifier(Modifier::DIM),
-        ));
+    // Line 1: Title — Artist (left) + sage-teal visualizer (right)
+    let title_str = if let Some(t) = &app.current_track {
+        format!(" {} — {}", sanitize_text(&t.title), sanitize_text(&t.artist))
     } else {
-        let gap = btn_x.saturating_sub(used_left);
-        if gap > 0 {
-            spans.push(Span::raw(" ".repeat(gap)));
+        format!(
+            " {}",
+            truncate(&sanitize_text(&app.status_msg), iw.saturating_sub(viz_w + 4))
+        )
+    };
+    let max_t = iw.saturating_sub(viz_w + 3);
+    let clipped_t = truncate(&title_str, max_t);
+    let clipped_t_w = display_width(&clipped_t);
+    let gap1 = iw.saturating_sub(clipped_t_w + viz_w + 1);
+    app.np_title_bounds = Some(Rect::new(inner.x, inner.y, (clipped_t_w as u16).min(inner.width), 1));
+    let viz_x = inner.x.saturating_add((clipped_t_w + gap1) as u16);
+    if viz_x < inner.right() {
+        app.viz_btn_bounds = Some(Rect::new(viz_x, inner.y, (viz_w as u16).min(inner.right() - viz_x), 1));
+    }
+
+    let line1 = Line::from(vec![
+        Span::styled(
+            clipped_t,
+            Style::default().fg(COL_TEXT).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" ".repeat(gap1)),
+        Span::styled(
+            viz_str,
+            Style::default().fg(if app.state.paused {
+                COL_MUTED
+            } else {
+                COL_ACCENT
+            }),
+        ),
+        Span::raw(" "),
+    ]);
+
+    // Line 2: |◀  [▶]  ▶|  1:24 ────●──── 3:50   vol 78% · shuffle · repeat
+    let b_prev = "|◀";
+    let b_play = if app.state.paused || app.current_track.is_none() {
+        "[▶]"
+    } else {
+        "[⏸]"
+    };
+    let b_next = "▶|";
+    let pos_s = format_time(app.state.position);
+    let total_dur = if app.state.duration > 0.0 {
+        app.state.duration
+    } else {
+        app.current_track
+            .as_ref()
+            .and_then(|t| t.duration)
+            .unwrap_or(0) as f64
+    };
+    let dur_s = format_time(total_dur);
+    let vol_s = if app.state.muted {
+        "vol 0% [m]".to_string()
+    } else {
+        format!("vol {}%", app.state.volume)
+    };
+    let shuf_s = "shuffle";
+    let rpt_s = if app.repeat && app.repeat_one {
+        "repeat¹"
+    } else {
+        "repeat"
+    };
+
+    let b_prev_w = display_width(b_prev);
+    let b_play_w = display_width(b_play);
+    let b_next_w = display_width(b_next);
+    let pos_w = display_width(&pos_s);
+    let dur_w = display_width(&dur_s);
+    let vol_w = display_width(&vol_s);
+    let shuf_w = display_width(shuf_s);
+    let rpt_w = display_width(rpt_s);
+
+    let left_ctrl_w = 1 + b_prev_w + 2 + b_play_w + 2 + b_next_w + 2 + pos_w + 1;
+    let right_ctrl_w = 1 + dur_w + 3 + vol_w + 3 + shuf_w + 3 + rpt_w + 1;
+    let bar_w = iw.saturating_sub(left_ctrl_w + right_ctrl_w).max(4);
+
+    let ratio = if total_dur > 0.0 && app.state.position.is_finite() {
+        (app.state.position / total_dur).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let knob = ((bar_w.saturating_sub(1) as f64) * ratio).round() as usize;
+    let filled_bar = "─".repeat(knob);
+    let rest_bar = "─".repeat(bar_w.saturating_sub(knob + 1));
+
+    let y2 = inner.y + 1;
+    let ir = inner.right();
+    let mut cx = inner.x + 1;
+    if cx < ir {
+        app.prev_btn_bounds = Some(Rect::new(cx, y2, (b_prev_w as u16).min(ir - cx), 1));
+    }
+    cx = cx.saturating_add((b_prev_w + 2) as u16);
+    if cx < ir {
+        app.play_btn_bounds = Some(Rect::new(cx, y2, (b_play_w as u16).min(ir - cx), 1));
+    }
+    cx = cx.saturating_add((b_play_w + 2) as u16);
+    if cx < ir {
+        app.next_btn_bounds = Some(Rect::new(cx, y2, (b_next_w as u16).min(ir - cx), 1));
+    }
+    let bar_x = inner.x.saturating_add(left_ctrl_w as u16);
+    if bar_x < ir {
+        app.progress_bounds = Some(Rect::new(bar_x, y2, (bar_w as u16).min(ir - bar_x), 1));
+    }
+
+    let mut rx = bar_x.saturating_add((bar_w + 1 + dur_w + 3) as u16);
+    if rx < ir {
+        app.vol_btn_bounds = Some(Rect::new(rx, y2, (vol_w as u16).min(ir - rx), 1));
+    }
+    rx = rx.saturating_add((vol_w + 3) as u16);
+    if rx < ir {
+        app.shuffle_btn_bounds = Some(Rect::new(rx, y2, (shuf_w as u16).min(ir - rx), 1));
+    }
+    rx = rx.saturating_add((shuf_w + 3) as u16);
+    if rx < ir {
+        app.repeat_btn_bounds = Some(Rect::new(rx, y2, (rpt_w as u16).min(ir - rx), 1));
+    }
+
+    let vol_style = if app.volume_mode {
+        Style::default()
+            .bg(COL_ROW_ACTIVE)
+            .fg(COL_ACCENT)
+            .add_modifier(Modifier::BOLD)
+    } else if app.state.muted {
+        Style::default().fg(COL_DANGER).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(COL_MUTED)
+    };
+    let line2 = Line::from(vec![
+        Span::styled(format!(" {b_prev}  "), Style::default().fg(COL_TEXT)),
+        Span::styled(
+            b_play,
+            Style::default().fg(COL_ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!("  {b_next}  "), Style::default().fg(COL_TEXT)),
+        Span::styled(format!("{pos_s} "), Style::default().fg(COL_MUTED)),
+        Span::styled(filled_bar, Style::default().fg(COL_ACCENT)),
+        Span::styled(
+            "●",
+            Style::default().fg(COL_ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(rest_bar, Style::default().fg(COL_BORDER)),
+        Span::styled(format!(" {dur_s}   "), Style::default().fg(COL_MUTED)),
+        Span::styled(vol_s, vol_style),
+        Span::styled(" · ", Style::default().fg(COL_BORDER)),
+        Span::styled(
+            shuf_s,
+            Style::default().fg(if app.shuffle {
+                COL_ACCENT
+            } else {
+                COL_MUTED
+            }),
+        ),
+        Span::styled(" · ", Style::default().fg(COL_BORDER)),
+        Span::styled(
+            rpt_s,
+            Style::default().fg(if app.repeat {
+                COL_ACCENT
+            } else {
+                COL_MUTED
+            }),
+        ),
+        Span::raw(" "),
+    ]);
+
+    frame.render_widget(
+        Paragraph::new(vec![line1, line2]).style(Style::default().bg(COL_PANEL)),
+        inner,
+    );
+}
+
+fn render_mockup_footer(frame: &mut Frame, app: &App, area: Rect) {
+    let hints: &[(&str, &str)] = if app.input_mode {
+        &[("enter", "search"), ("↑/↓", "history"), ("esc", "cancel")]
+    } else if app.filter_mode {
+        &[("type", "filter"), ("esc", "clear"), ("enter", "done")]
+    } else if app.volume_mode {
+        &[("↑/↓", "vol ±5%"), ("m", "mute"), ("enter/esc", "done")]
+    } else {
+        &[
+            ("space", "pause"),
+            ("n", "next"),
+            ("p", "prev"),
+            ("s", "shuffle"),
+            ("r", "repeat"),
+            ("/", "filter"),
+            ("v", "volume"),
+            ("q", "quit"),
+            ("?", "help"),
+        ]
+    };
+    let mut spans = vec![Span::raw("  ")];
+    for (i, (k, v)) in hints.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled(" · ", Style::default().fg(COL_BORDER)));
         }
+        spans.push(Span::styled(
+            *k,
+            Style::default().fg(COL_TEXT).add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(
+            format!(" {v}"),
+            Style::default().fg(COL_MUTED),
+        ));
     }
-
-    let btn_style = if app.show_help {
-        Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
-    } else {
-        Style::default().add_modifier(Modifier::BOLD)
-    };
-    spans.push(Span::styled(help_btn, btn_style));
-
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(COL_BG)),
+        area,
+    );
 }
 
 fn render_search_box(frame: &mut Frame, app: &App, area: Rect) {
-    let block = box_block("Search".to_string(), app.input_mode);
+    let block = box_block("search".to_string(), app.input_mode);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -323,608 +633,1014 @@ fn render_search_box(frame: &mut Frame, app: &App, area: Rect) {
     let (prompt, style) = if app.input_mode {
         (
             format!(" ›  {clean_query}▏"),
-            Style::default().fg(Color::Reset),
+            Style::default().fg(COL_TEXT),
         )
     } else if clean_query.is_empty() {
         (
-            " ›  Search YouTube Music or paste URL...".to_string(),
-            Style::default().add_modifier(Modifier::DIM),
+            " ›  search youtube music or paste url...".to_string(),
+            Style::default().fg(COL_MUTED),
         )
     } else {
         (
             format!(" ›  {clean_query}"),
-            Style::default().add_modifier(Modifier::DIM),
+            Style::default().fg(COL_MUTED),
         )
     };
     frame.render_widget(
-        Paragraph::new(truncate(&prompt, inner.width as usize)).style(style),
+        Paragraph::new(truncate(&prompt, inner.width as usize))
+            .style(style.bg(COL_PANEL)),
         inner,
     );
 }
 
-fn render_lyrics(frame: &mut Frame, app: &App, area: Rect) {
-    let title = match &app.current_track {
-        Some(t) => format!(
-            "Lyrics · {} — {}",
-            truncate(&t.title, 28),
-            truncate(&t.artist, 20)
-        ),
-        None => "Lyrics".to_string(),
-    };
-    let block = box_block(title, true);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    if inner.height == 0 || inner.width < 10 {
-        return;
-    }
-
-    let mut lines: Vec<Line> = Vec::new();
-    if app.current_track.is_none() {
-        lines.push(Line::from(Span::styled(
-            "  Play a track to load synced lyrics.",
-            Style::default().add_modifier(Modifier::DIM),
-        )));
-    } else if app.lyrics_loading {
-        lines.push(Line::from(Span::styled(
-            "  Fetching lyrics...",
-            Style::default().add_modifier(Modifier::DIM),
-        )));
-    } else if let Some(err) = &app.lyrics_error {
-        lines.push(Line::from(Span::styled(
-            format!("  {err}"),
-            Style::default().add_modifier(Modifier::DIM),
-        )));
-    } else {
-        match &app.lyrics_data {
-            Some(LyricsData::Synced(items)) => {
-                let active = active_lyric_index(items, app.state.position);
-                let h = inner.height as usize;
-                let center = active.unwrap_or(0);
-                let start = center.saturating_sub(h / 2);
-                let end = (start + h).min(items.len());
-                for (i, item) in items[start..end].iter().enumerate() {
-                    let real_idx = start + i;
-                    let is_cur = active == Some(real_idx);
-                    let text = if item.text.is_empty() { "♪" } else { &item.text };
-                    let prefix = if is_cur { "▸ " } else { "  " };
-                    let style = if is_cur {
-                        Style::default().add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default().add_modifier(Modifier::DIM)
-                    };
-                    lines.push(Line::from(Span::styled(
-                        truncate(&format!("{prefix}{text}"), inner.width as usize),
-                        style,
-                    )));
-                }
-            }
-            Some(LyricsData::Plain(items)) => {
-                for item in items.iter().take(inner.height as usize) {
-                    lines.push(Line::from(Span::raw(truncate(
-                        &format!("  {item}"),
-                        inner.width as usize,
-                    ))));
-                }
-            }
-            Some(LyricsData::NotFound) | None => {
-                lines.push(Line::from(Span::styled(
-                    "  No lyrics found for this track.",
-                    Style::default().add_modifier(Modifier::DIM),
-                )));
-            }
-        }
-    }
-    frame.render_widget(Paragraph::new(lines), inner);
-}
-
-fn render_home(frame: &mut Frame, app: &mut App, area: Rect) {
-    let mut rows = app.home_rows();
-    app.snap_home_selection(&rows);
-
-    if area.width >= 74 && area.height >= 12 {
-        render_home_wide(frame, app, area, &rows);
-        return;
-    }
-
-    let block = box_block("Home".to_string(), true);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    let inner_h = inner.height as usize;
-    let inner_w = inner.width.saturating_sub(2) as usize;
-    if inner_h == 0 {
-        return;
-    }
-
-    if app.selected < app.scroll {
-        app.scroll = app.selected;
-    } else if app.selected >= app.scroll + inner_h {
-        app.scroll = app.selected + 1 - inner_h;
-    }
-
-    let mut lines = Vec::with_capacity(inner_h);
-    for (idx, row) in rows.drain(..).enumerate().skip(app.scroll).take(inner_h) {
-        let is_sel = idx == app.selected;
-        match row.kind {
-            HomeRowKind::Header => {
-                lines.push(Line::from(Span::styled(
-                    truncate(&format!(" ── {}", row.label), inner_w),
-                    Style::default().add_modifier(Modifier::BOLD | Modifier::DIM),
-                )));
-            }
-            HomeRowKind::Playlist => {
-                let prefix = if is_sel { " ▸ " } else { "   " };
-                let style = if is_sel {
-                    Style::default().add_modifier(Modifier::REVERSED)
-                } else {
-                    Style::default()
-                };
-                lines.push(Line::from(Span::styled(
-                    truncate(
-                        &format!(
-                            "{prefix}♫ {} ({})",
-                            sanitize_text(&row.label),
-                            row.playlist_count
-                        ),
-                        inner_w,
-                    ),
-                    style,
-                )));
-            }
-            HomeRowKind::Track => {
-                if let Some(t) = row.track {
-                    let line = format_track_line(
-                        &t,
-                        is_sel,
-                        false,
-                        app.store.is_saved(&t.id),
-                        false,
-                        inner_w,
-                    );
-                    let style = if is_sel {
-                        Style::default().add_modifier(Modifier::REVERSED)
-                    } else {
-                        Style::default()
-                    };
-                    lines.push(Line::from(Span::styled(format!(" {line}"), style)));
-                }
-            }
-        }
-    }
-    frame.render_widget(Paragraph::new(lines), inner);
-}
-
-fn render_home_wide(frame: &mut Frame, app: &App, area: Rect, rows: &[HomeRow]) {
-    let left_w = ((area.width as usize * 42) / 100).clamp(32, 46) as u16;
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Length(left_w),
-            Constraint::Length(1),
-            Constraint::Min(10),
-        ])
-        .split(area);
-
-    let left_area = cols[0];
-    let right_area = cols[2];
-
-    let hero_h = if area.height >= 14 { 4 } else { 0 };
-    let left_rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(hero_h), Constraint::Min(4)])
-        .split(left_area);
-
-    if hero_h > 0 {
-        let block = box_block("Home".to_string(), false);
-        let inner = block.inner(left_rows[0]);
-        frame.render_widget(block, left_rows[0]);
-        let iw = inner.width.saturating_sub(2) as usize;
-        let badge = "Local";
-        let mut line1_spans = vec![Span::styled(
-            format!(" {}", truncate("♪ Zither", iw)),
-            Style::default().add_modifier(Modifier::BOLD),
-        )];
-        if iw > badge.len() + 12 {
-            let pad = iw.saturating_sub("♪ Zither".chars().count() + badge.len());
-            line1_spans.push(Span::raw(" ".repeat(pad)));
-            line1_spans.push(Span::styled(
-                badge,
-                Style::default().add_modifier(Modifier::DIM),
-            ));
-        }
-        let (saved_cnt, pl_cnt, hist_cnt) = app.store.counts();
-        let stats = format!(" {saved_cnt} saved  ·  {pl_cnt} playlists  ·  {hist_cnt} played");
-        frame.render_widget(
-            Paragraph::new(vec![
-                Line::from(line1_spans),
-                Line::from(Span::styled(
-                    truncate(&stats, iw + 1),
-                    Style::default().add_modifier(Modifier::DIM),
-                )),
-            ]),
-            inner,
-        );
-    }
-
-    let pl_items: Vec<(usize, &HomeRow)> = rows
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| r.kind == HomeRowKind::Playlist)
-        .collect();
-    let pl_focused = pl_items.iter().any(|(idx, _)| *idx == app.selected);
-    let pl_block = box_block(format!("Playlists ({})", pl_items.len()), pl_focused);
-    let pl_inner = pl_block.inner(left_rows[1]);
-    frame.render_widget(pl_block, left_rows[1]);
-    let mw = pl_inner.width.saturating_sub(2) as usize;
-    let mut pl_lines = Vec::new();
-    if pl_items.is_empty() {
-        pl_lines.push(Line::from(Span::styled(
-            format!(" {}", truncate("No playlists yet", mw)),
-            Style::default().add_modifier(Modifier::DIM),
-        )));
-        pl_lines.push(Line::from(Span::styled(
-            format!(" {}", truncate("Press P → c to create one", mw)),
-            Style::default().add_modifier(Modifier::DIM),
-        )));
-    } else {
-        for (idx, row) in pl_items.iter().take(pl_inner.height as usize) {
-            let is_sel = *idx == app.selected;
-            let prefix = if is_sel { " ▸ " } else { "   " };
-            let style = if is_sel {
-                Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
-            } else {
-                Style::default()
-            };
-            pl_lines.push(Line::from(Span::styled(
-                truncate(
-                    &format!("{prefix}♫ {} ({})", sanitize_text(&row.label), row.playlist_count),
-                    mw + 1,
-                ),
-                style,
-            )));
-        }
-    }
-    frame.render_widget(Paragraph::new(pl_lines), pl_inner);
-
-    let sug_items: Vec<(usize, &Track)> = rows
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| r.kind == HomeRowKind::Track && r.section == "suggestions")
-        .filter_map(|(idx, r)| r.track.as_ref().map(|t| (idx, t)))
-        .collect();
-    let lib_items: Vec<(usize, &Track)> = rows
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| r.kind == HomeRowKind::Track && (r.section == "history" || r.section == "saved"))
-        .filter_map(|(idx, r)| r.track.as_ref().map(|t| (idx, t)))
-        .collect();
-
-    let sug_h = (right_area.height / 2).max(5);
-    let right_panes = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(sug_h), Constraint::Min(4)])
-        .split(right_area);
-
-    let sug_empty = if app.suggestions_loading {
-        "Loading suggestions..."
-    } else {
-        "No suggestions yet"
-    };
-    render_home_track_panel(
-        frame,
-        app,
-        right_panes[0],
-        format!("✨ Suggestions ({})", sug_items.len()),
-        &sug_items,
-        sug_empty,
-        "Play a track or search (/) to generate suggestions",
-        true,
-    );
-    render_home_track_panel(
-        frame,
-        app,
-        right_panes[1],
-        format!("↻ History & Saved ({})", lib_items.len()),
-        &lib_items,
-        "No history or saved tracks yet",
-        "Press / to search or b to save a track",
-        false,
-    );
-}
-
+/// Shared clean single-panel mockup table renderer used by Home, Tracks, Queue, and Playlist tracks.
 #[allow(clippy::too_many_arguments)]
-fn render_home_track_panel(
+fn render_track_table_panel(
     frame: &mut Frame,
-    app: &App,
+    app: &mut App,
     area: Rect,
-    title: String,
-    items: &[(usize, &Track)],
+    title: &str,
+    stats_override: Option<String>,
+    subtitle_line: Option<Line<'static>>,
+    rows: &[(usize, &Track)],
+    selected_key: Option<usize>,
+    current_track_id: Option<&str>,
+    current_key: Option<usize>,
+    past_before_key: Option<usize>,
     empty_title: &str,
     empty_hint: &str,
-    is_saved_panel: bool,
+    footer_hint: Option<&str>,
+    panel_active: bool,
 ) {
-    let has_focus = items.iter().any(|(idx, _)| *idx == app.selected);
-    let block = box_block(title, has_focus);
+    let block = box_block(String::new(), panel_active);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let inner_h = inner.height as usize;
-    let inner_w = inner.width.saturating_sub(2) as usize;
-    if inner_h == 0 || inner_w < 6 {
+    if inner.height < 2 || inner.width < 12 {
         return;
     }
 
-    if items.is_empty() {
-        let pad_top = inner_h.saturating_sub(2) / 2;
-        let mut lines = vec![Line::raw(""); pad_top];
-        lines.push(Line::from(Span::styled(
-            format!(" {}", truncate(empty_title, inner_w)),
-            Style::default().add_modifier(Modifier::DIM | Modifier::BOLD),
-        )));
-        if inner_h >= 2 {
-            lines.push(Line::from(Span::styled(
-                format!(" {}", truncate(empty_hint, inner_w)),
-                Style::default().add_modifier(Modifier::DIM),
-            )));
+    let pad_x: u16 = if inner.width >= 32 { 2 } else { 1 };
+    let pad_s: &'static str = if pad_x == 2 { "  " } else { " " };
+    let cw = inner.width.saturating_sub(pad_x * 2) as usize;
+    let total_secs = track_total_seconds(rows.iter().map(|(_, t)| *t));
+    let stats = stats_override.unwrap_or_else(|| {
+        format!(
+            "{} tracks · {}",
+            format_count(rows.len()),
+            format_total_duration(total_secs)
+        )
+    });
+
+    let mut y = inner.y;
+    let max_y = inner.y + inner.height;
+
+    // Row 0: Bold title + muted stats (e.g. "home  12 tracks · 42m 15s")
+    let title_clean = truncate(&sanitize_text(&title.to_lowercase()), cw.saturating_sub(8));
+    let stats_budget = cw.saturating_sub(title_clean.chars().count() + 2);
+    let stats_clean = truncate(&stats, stats_budget);
+    let header_line = Line::from(vec![
+        Span::raw(pad_s),
+        Span::styled(
+            title_clean,
+            Style::default().fg(COL_TEXT).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(stats_clean, Style::default().fg(COL_MUTED)),
+    ]);
+    frame.render_widget(
+        Paragraph::new(header_line).style(Style::default().bg(COL_PANEL)),
+        Rect::new(inner.x, y, inner.width, 1),
+    );
+    y += 1;
+
+    // Row 1: Inline filter line: "filter [ <query or placeholder> ]"
+    if y < max_y {
+        let filter_clean = sanitize_text(&app.list_filter);
+        let filter_text = if app.filter_mode {
+            format!("{filter_clean}▏")
+        } else if !filter_clean.is_empty() {
+            filter_clean.clone()
+        } else {
+            "type to filter...".to_string()
+        };
+        let max_filter_w = cw.saturating_sub(11).max(6);
+        let clipped_filter = truncate(&filter_text, max_filter_w);
+        let val_style = if app.filter_mode {
+            Style::default().fg(COL_TEXT)
+        } else if !filter_clean.is_empty() {
+            Style::default().fg(COL_ACCENT)
+        } else {
+            Style::default().fg(COL_MUTED)
+        };
+        let prefix = "filter [ ";
+        let suffix = " ]";
+        let full_w = prefix.chars().count() + clipped_filter.chars().count() + suffix.chars().count();
+        app.filter_bounds = Some(Rect::new(
+            inner.x + pad_x,
+            y,
+            (full_w as u16).min(cw as u16),
+            1,
+        ));
+        let fline = Line::from(vec![
+            Span::raw(pad_s),
+            Span::styled(prefix, Style::default().fg(COL_MUTED)),
+            Span::styled(clipped_filter, val_style),
+            Span::styled(suffix, Style::default().fg(COL_MUTED)),
+        ]);
+        frame.render_widget(
+            Paragraph::new(fline).style(Style::default().bg(COL_PANEL)),
+            Rect::new(inner.x, y, inner.width, 1),
+        );
+        y += 1;
+    }
+
+    // Optional subtitle / tab strip (e.g. songs / artists / albums on Tracks view)
+    if let Some(sub) = subtitle_line {
+        if y < max_y {
+            frame.render_widget(
+                Paragraph::new(sub).style(Style::default().bg(COL_PANEL)),
+                Rect::new(inner.x, y, inner.width, 1),
+            );
+            y += 1;
         }
-        frame.render_widget(Paragraph::new(lines), inner);
-        return;
+    } else if y < max_y {
+        // Blank breathing room line just like the mockup
+        y += 1;
     }
 
-    let sel_pos = items
-        .iter()
-        .position(|(idx, _)| *idx == app.selected)
-        .unwrap_or(0);
-    let scroll = if sel_pos >= inner_h {
-        sel_pos + 1 - inner_h
+    // Column layout matching mockup: # | title | artist | time (hide artist when narrow)
+    let idx_w: usize = 4; // "01  "
+    let dot_w: usize = 2; // "● "
+    let time_w: usize = 6; // right-aligned mm:ss
+    let show_artist = cw >= 36;
+    let gap_w: usize = if show_artist { 2 } else { 1 };
+    let gap_s: &'static str = if gap_w == 2 { "  " } else { " " };
+    let fixed_w = idx_w + dot_w + time_w + if show_artist { gap_w * 2 } else { gap_w };
+    let body_w = cw.saturating_sub(fixed_w);
+    let artist_w = if show_artist {
+        (body_w * 34 / 100).clamp(10, 28)
     } else {
         0
     };
+    let title_w = body_w.saturating_sub(artist_w).max(4);
 
-    let mut lines = Vec::with_capacity(inner_h);
-    for (idx, t) in items.iter().skip(scroll).take(inner_h) {
-        let is_sel = *idx == app.selected;
-        let is_cur = app.current_track.as_ref().is_some_and(|c| c.id == t.id);
-        let star = is_saved_panel || app.store.is_saved(&t.id);
-        let line = format_track_line(t, is_sel, is_cur, star, true, inner_w);
-        let style = if is_sel {
-            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
-        } else if is_cur {
-            Style::default().add_modifier(Modifier::BOLD)
+    // Column header line: "#   title   artist   time"
+    if y < max_y {
+        let lbl_idx = format!("#{}", sort_arrow(app.sort_col, SortColumn::Index, app.sort_order));
+        let lbl_title = format!(
+            "title{}",
+            sort_arrow(app.sort_col, SortColumn::Title, app.sort_order)
+        );
+        let lbl_artist = format!(
+            "artist{}",
+            sort_arrow(app.sort_col, SortColumn::Artist, app.sort_order)
+        );
+        let lbl_time = format!(
+            "time{}",
+            sort_arrow(app.sort_col, SortColumn::Time, app.sort_order)
+        );
+
+        let ir = inner.right();
+        let x_idx = inner.x.saturating_add(pad_x);
+        let x_title = x_idx.saturating_add((idx_w + dot_w) as u16);
+        let x_artist = x_title.saturating_add((title_w + gap_w) as u16);
+        let x_time = if show_artist {
+            x_artist.saturating_add((artist_w + gap_w) as u16)
         } else {
-            Style::default()
+            x_title.saturating_add((title_w + gap_w) as u16)
         };
-        lines.push(Line::from(Span::styled(format!(" {line}"), style)));
+
+        if x_idx < ir {
+            app.col_header_bounds
+                .push((Rect::new(x_idx, y, (idx_w as u16).min(ir - x_idx), 1), SortColumn::Index));
+        }
+        if x_title < ir {
+            app.col_header_bounds.push((
+                Rect::new(
+                    x_title,
+                    y,
+                    (title_w.max(display_width(&lbl_title)) as u16).min(ir - x_title),
+                    1,
+                ),
+                SortColumn::Title,
+            ));
+        }
+        if show_artist && x_artist < ir {
+            app.col_header_bounds.push((
+                Rect::new(
+                    x_artist,
+                    y,
+                    (artist_w.max(display_width(&lbl_artist)) as u16).min(ir - x_artist),
+                    1,
+                ),
+                SortColumn::Artist,
+            ));
+        }
+        if x_time < ir {
+            app.col_header_bounds
+                .push((Rect::new(x_time, y, (time_w as u16).min(ir - x_time), 1), SortColumn::Time));
+        }
+
+        let active_hdr = |col: SortColumn| {
+            if app.sort_col == col {
+                Style::default().fg(COL_TEXT)
+            } else {
+                Style::default().fg(COL_MUTED)
+            }
+        };
+        let mut hdr_spans = vec![
+            Span::raw(pad_s),
+            Span::styled(pad_right(&lbl_idx, idx_w + dot_w), active_hdr(SortColumn::Index)),
+            Span::styled(pad_right(&lbl_title, title_w), active_hdr(SortColumn::Title)),
+        ];
+        if show_artist {
+            hdr_spans.push(Span::raw(gap_s));
+            hdr_spans.push(Span::styled(
+                pad_right(&lbl_artist, artist_w),
+                active_hdr(SortColumn::Artist),
+            ));
+        }
+        hdr_spans.push(Span::raw(gap_s));
+        hdr_spans.push(Span::styled(
+            format!("{lbl_time:>time_w$}"),
+            active_hdr(SortColumn::Time),
+        ));
+        frame.render_widget(
+            Paragraph::new(Line::from(hdr_spans)).style(Style::default().bg(COL_PANEL)),
+            Rect::new(inner.x, y, inner.width, 1),
+        );
+        y += 1;
     }
-    frame.render_widget(Paragraph::new(lines), inner);
-}
 
-fn render_tracks(frame: &mut Frame, app: &mut App, area: Rect) {
-    let tab_bar = format!(
-        "{} [1] Songs ({})  {} [2] Artists ({})  {} [3] Albums ({})",
-        if app.search_tab == crate::app::SearchTab::Songs { "▸" } else { " " },
-        app.tracks.len(),
-        if app.search_tab == crate::app::SearchTab::Artists { "▸" } else { " " },
-        app.artists.len(),
-        if app.search_tab == crate::app::SearchTab::Albums { "▸" } else { " " },
-        app.albums.len(),
-    );
-    let title = if let Some(name) = &app.active_playlist_name {
-        format!("Tracks · {}  |  {}", truncate(&sanitize_text(name), 24), tab_bar)
+    // Thin horizontal divider under table header
+    if y < max_y {
+        let div = Line::from(vec![
+            Span::raw(pad_s),
+            Span::styled("─".repeat(cw), Style::default().fg(COL_BORDER)),
+        ]);
+        frame.render_widget(
+            Paragraph::new(div).style(Style::default().bg(COL_PANEL)),
+            Rect::new(inner.x, y, inner.width, 1),
+        );
+        y += 1;
+    }
+
+    let reserve_footer = if footer_hint.is_some() && max_y.saturating_sub(y) >= 3 {
+        1
     } else {
-        tab_bar
+        0
     };
-    let block = box_block(title, false);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    let inner_h = inner.height as usize;
-    let inner_w = inner.width.saturating_sub(2) as usize;
-    if inner_h == 0 {
+    let list_h = max_y.saturating_sub(y + reserve_footer) as usize;
+    if list_h == 0 {
         return;
     }
 
+    if rows.is_empty() {
+        let pad_top = list_h.saturating_sub(2) / 2;
+        let mut lines = vec![Line::raw(""); pad_top];
+        lines.push(Line::from(vec![
+            Span::raw(pad_s),
+            Span::styled(
+                truncate(empty_title, cw),
+                Style::default().fg(COL_MUTED).add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        if list_h >= 2 {
+            lines.push(Line::from(vec![
+                Span::raw(pad_s),
+                Span::styled(truncate(empty_hint, cw), Style::default().fg(COL_MUTED)),
+            ]));
+        }
+        frame.render_widget(
+            Paragraph::new(lines).style(Style::default().bg(COL_PANEL)),
+            Rect::new(inner.x, y, inner.width, list_h as u16),
+        );
+    } else {
+        let sel_pos = selected_key
+            .and_then(|sk| rows.iter().position(|(k, _)| *k == sk))
+            .unwrap_or(0);
+        let scroll = if sel_pos >= list_h {
+            sel_pos + 1 - list_h
+        } else {
+            0
+        };
+
+        let mut lines = Vec::with_capacity(list_h);
+        for (disp_i, (row_key, t)) in rows.iter().enumerate().skip(scroll).take(list_h) {
+            let is_sel = selected_key == Some(*row_key);
+            let is_cur = current_key
+                .map(|ck| ck == *row_key)
+                .unwrap_or_else(|| current_track_id.is_some_and(|cid| cid == t.id));
+            let is_past = past_before_key.is_some_and(|pk| *row_key < pk);
+
+            let bg = if is_sel { COL_ROW_ACTIVE } else { COL_PANEL };
+            let idx_str = format!("{:02}  ", disp_i + 1);
+            let dot_str = if is_cur { "● " } else { "  " };
+            let title_str = pad_right(&sanitize_text(&t.title), title_w);
+            let time_str = format!("{:>time_w$}", track_time_label(t));
+
+            let idx_style = Style::default().bg(bg).fg(COL_MUTED);
+            let dot_style = Style::default()
+                .bg(bg)
+                .fg(if is_cur { COL_ACCENT } else { COL_MUTED });
+            let title_style = if is_sel || is_cur {
+                Style::default()
+                    .bg(bg)
+                    .fg(COL_TEXT)
+                    .add_modifier(Modifier::BOLD)
+            } else if is_past {
+                Style::default().bg(bg).fg(COL_MUTED)
+            } else {
+                Style::default().bg(bg).fg(COL_TEXT)
+            };
+            let meta_style = if is_sel {
+                Style::default().bg(bg).fg(COL_TEXT)
+            } else {
+                Style::default().bg(bg).fg(COL_MUTED)
+            };
+
+            let used_w = pad_x as usize + fixed_w + title_w + artist_w;
+            let right_pad = (inner.width as usize).saturating_sub(used_w);
+
+            let mut row_spans = Vec::with_capacity(if show_artist { 9 } else { 7 });
+            row_spans.push(Span::styled(pad_s, Style::default().bg(bg)));
+            row_spans.push(Span::styled(idx_str, idx_style));
+            row_spans.push(Span::styled(dot_str, dot_style));
+            row_spans.push(Span::styled(title_str, title_style));
+            if show_artist {
+                let artist_str = pad_right(&sanitize_text(&t.artist), artist_w);
+                row_spans.push(Span::styled(gap_s, Style::default().bg(bg)));
+                row_spans.push(Span::styled(artist_str, meta_style));
+            }
+            row_spans.push(Span::styled(gap_s, Style::default().bg(bg)));
+            row_spans.push(Span::styled(time_str, meta_style));
+            if right_pad > 0 {
+                row_spans.push(Span::styled(" ".repeat(right_pad), Style::default().bg(bg)));
+            }
+            lines.push(Line::from(row_spans));
+        }
+
+        frame.render_widget(
+            Paragraph::new(lines).style(Style::default().bg(COL_PANEL)),
+            Rect::new(inner.x, y, inner.width, list_h as u16),
+        );
+    }
+
+    if reserve_footer > 0 {
+        if let Some(hint) = footer_hint {
+            let fy = inner.y + inner.height - 1;
+            let fl = Line::from(vec![
+                Span::raw(pad_s),
+                Span::styled(truncate(hint, cw), Style::default().fg(COL_MUTED)),
+            ]);
+            frame.render_widget(
+                Paragraph::new(fl).style(Style::default().bg(COL_PANEL)),
+                Rect::new(inner.x, fy, inner.width, 1),
+            );
+        }
+    }
+}
+
+fn render_home(frame: &mut Frame, app: &mut App, area: Rect) {
+    let block = box_block(String::new(), true);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height < 3 || inner.width < 16 {
+        return;
+    }
+
+    let pad_x: u16 = if inner.width >= 32 { 2 } else { 1 };
+    let pad_s: &'static str = if pad_x == 2 { "  " } else { " " };
+    let cw = inner.width.saturating_sub(pad_x * 2) as usize;
+    let (saved_cnt, pl_cnt, hist_cnt) = app.store.counts();
+    let dev_lbl = app.active_device_label();
+
+    let mut y = inner.y;
+    let max_y = inner.y + inner.height;
+
+    // Header: bold title + muted subtitle
+    let hdr = Line::from(vec![
+        Span::raw(pad_s),
+        Span::styled(
+            "home",
+            Style::default().fg(COL_TEXT).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(
+            truncate("zither command hub", cw.saturating_sub(6)),
+            Style::default().fg(COL_MUTED),
+        ),
+    ]);
+    frame.render_widget(
+        Paragraph::new(hdr).style(Style::default().bg(COL_PANEL)),
+        Rect::new(inner.x, y, inner.width, 1),
+    );
+    y += 1;
+
+    // Divider
+    if y < max_y {
+        let div = Line::from(vec![
+            Span::raw(pad_s),
+            Span::styled("─".repeat(cw), Style::default().fg(COL_BORDER)),
+        ]);
+        frame.render_widget(
+            Paragraph::new(div).style(Style::default().bg(COL_PANEL)),
+            Rect::new(inner.x, y, inner.width, 1),
+        );
+        y += 1;
+    }
+
+    // Breathing room
+    if y < max_y {
+        y += 1;
+    }
+
+    let reserve_footer = if max_y.saturating_sub(y) >= 4 { 1 } else { 0 };
+    let body_h = max_y.saturating_sub(y + reserve_footer) as usize;
+    if body_h == 0 {
+        return;
+    }
+
+    let nav_items: Vec<(&str, &str, String, bool)> = vec![
+        ("home", "home", "command hub".to_string(), true),
+        ("search", "search", "ctrl+f".to_string(), false),
+        ("liked", "liked songs", format!("{saved_cnt} tracks"), false),
+        ("history", "history", format!("{hist_cnt} played"), false),
+        ("", "playlists", format!("{pl_cnt} · P"), false),
+        ("devices", "devices", dev_lbl, false),
+    ];
+
+    let keybinds: &[(&str, &str)] = &[
+        ("ctrl+f", "search youtube music"),
+        ("/", "filter current list"),
+        ("space", "play / pause"),
+        ("n / p", "next / previous track"),
+        ("s", "toggle shuffle"),
+        ("r", "cycle repeat"),
+        ("0", "replay track"),
+        ("v", "volume mode"),
+        ("?", "help modal"),
+        ("q", "quit zither"),
+    ];
+
+    let two_col = cw >= 52;
+    if two_col {
+        let left_w = (cw * 44 / 100).clamp(22, 34);
+        let right_x = inner.x + pad_x + left_w as u16 + 3;
+        let right_w = cw.saturating_sub(left_w + 3);
+
+        // Left column: navigation
+        let left_hdr = Line::from(vec![
+            Span::raw(pad_s),
+            Span::styled(
+                "navigation",
+                Style::default().fg(COL_ACCENT).add_modifier(Modifier::BOLD),
+            ),
+        ]);
+        frame.render_widget(
+            Paragraph::new(left_hdr).style(Style::default().bg(COL_PANEL)),
+            Rect::new(inner.x, y, pad_x + left_w as u16, 1),
+        );
+
+        let nav_lbl_w = 13usize;
+        let nav_meta_w = left_w.saturating_sub(nav_lbl_w + 4);
+        for (i, (target, label, meta, active)) in nav_items.iter().enumerate() {
+            let ry = y + 1 + i as u16;
+            if ry >= y + body_h as u16 {
+                break;
+            }
+            let row_rect = Rect::new(inner.x + pad_x, ry, left_w as u16, 1);
+            if !target.is_empty() {
+                app.sidebar_item_bounds.push((row_rect, (*target).to_string()));
+            }
+            let dot = if *active { "● " } else { "  " };
+            let line = Line::from(vec![
+                Span::styled(
+                    dot,
+                    Style::default().fg(if *active { COL_ACCENT } else { COL_MUTED }),
+                ),
+                Span::styled(
+                    pad_right(label, nav_lbl_w),
+                    Style::default()
+                        .fg(COL_TEXT)
+                        .add_modifier(if *active { Modifier::BOLD } else { Modifier::empty() }),
+                ),
+                Span::styled(
+                    truncate(meta, nav_meta_w),
+                    Style::default().fg(COL_MUTED),
+                ),
+            ]);
+            frame.render_widget(
+                Paragraph::new(line).style(Style::default().bg(COL_PANEL)),
+                row_rect,
+            );
+        }
+
+        // Right column: keybinds quick reference
+        let right_hdr = Line::from(Span::styled(
+            "keybinds",
+            Style::default().fg(COL_ACCENT).add_modifier(Modifier::BOLD),
+        ));
+        frame.render_widget(
+            Paragraph::new(right_hdr).style(Style::default().bg(COL_PANEL)),
+            Rect::new(right_x, y, right_w as u16, 1),
+        );
+
+        let key_w = 8usize;
+        let desc_w = right_w.saturating_sub(key_w + 2);
+        for (i, (key, desc)) in keybinds.iter().enumerate() {
+            let ry = y + 1 + i as u16;
+            if ry >= y + body_h as u16 {
+                break;
+            }
+            let line = Line::from(vec![
+                Span::styled(
+                    pad_right(key, key_w),
+                    Style::default().fg(COL_TEXT).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("  "),
+                Span::styled(truncate(desc, desc_w), Style::default().fg(COL_MUTED)),
+            ]);
+            frame.render_widget(
+                Paragraph::new(line).style(Style::default().bg(COL_PANEL)),
+                Rect::new(right_x, ry, right_w as u16, 1),
+            );
+        }
+    } else {
+        // Compact single-column fallback
+        let mut cur_y = y;
+        let end_y = y + body_h as u16;
+        if cur_y < end_y {
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::raw(pad_s),
+                    Span::styled(
+                        "navigation",
+                        Style::default().fg(COL_ACCENT).add_modifier(Modifier::BOLD),
+                    ),
+                ]))
+                .style(Style::default().bg(COL_PANEL)),
+                Rect::new(inner.x, cur_y, inner.width, 1),
+            );
+            cur_y += 1;
+        }
+        for (target, label, meta, active) in &nav_items {
+            if cur_y >= end_y {
+                break;
+            }
+            let row_rect = Rect::new(inner.x + pad_x, cur_y, cw as u16, 1);
+            if !target.is_empty() {
+                app.sidebar_item_bounds.push((row_rect, (*target).to_string()));
+            }
+            let dot = if *active { "● " } else { "  " };
+            let line = Line::from(vec![
+                Span::styled(
+                    dot,
+                    Style::default().fg(if *active { COL_ACCENT } else { COL_MUTED }),
+                ),
+                Span::styled(pad_right(label, 12), Style::default().fg(COL_TEXT)),
+                Span::styled(
+                    truncate(meta, cw.saturating_sub(14)),
+                    Style::default().fg(COL_MUTED),
+                ),
+            ]);
+            frame.render_widget(
+                Paragraph::new(line).style(Style::default().bg(COL_PANEL)),
+                row_rect,
+            );
+            cur_y += 1;
+        }
+        if cur_y + 1 < end_y {
+            cur_y += 1;
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::raw(pad_s),
+                    Span::styled(
+                        "keybinds",
+                        Style::default().fg(COL_ACCENT).add_modifier(Modifier::BOLD),
+                    ),
+                ]))
+                .style(Style::default().bg(COL_PANEL)),
+                Rect::new(inner.x, cur_y, inner.width, 1),
+            );
+            cur_y += 1;
+        }
+        for (key, desc) in keybinds {
+            if cur_y >= end_y {
+                break;
+            }
+            let line = Line::from(vec![
+                Span::raw(pad_s),
+                Span::styled(
+                    pad_right(key, 8),
+                    Style::default().fg(COL_TEXT).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    truncate(desc, cw.saturating_sub(10)),
+                    Style::default().fg(COL_MUTED),
+                ),
+            ]);
+            frame.render_widget(
+                Paragraph::new(line).style(Style::default().bg(COL_PANEL)),
+                Rect::new(inner.x, cur_y, inner.width, 1),
+            );
+            cur_y += 1;
+        }
+    }
+
+    if reserve_footer > 0 {
+        let fy = inner.y + inner.height - 1;
+        let summary = format!("{saved_cnt} liked · {pl_cnt} playlists · {hist_cnt} played");
+        let fl = Line::from(vec![
+            Span::raw(pad_s),
+            Span::styled(truncate(&summary, cw), Style::default().fg(COL_MUTED)),
+        ]);
+        frame.render_widget(
+            Paragraph::new(fl).style(Style::default().bg(COL_PANEL)),
+            Rect::new(inner.x, fy, inner.width, 1),
+        );
+    }
+}
+
+fn render_tracks(frame: &mut Frame, app: &mut App, area: Rect) {
+    let title = app
+        .active_playlist_name
+        .clone()
+        .unwrap_or_else(|| "tracks".to_string());
+
+    let has_other_tabs = !app.artists.is_empty() || !app.albums.is_empty();
+    let tab_line = if has_other_tabs || app.search_tab != SearchTab::Songs {
+        let tab_span = |lbl: &str, active: bool| {
+            if active {
+                Span::styled(
+                    format!("[{lbl}]"),
+                    Style::default().fg(COL_ACCENT).add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Span::styled(lbl.to_string(), Style::default().fg(COL_MUTED))
+            }
+        };
+        Some(Line::from(vec![
+            Span::raw("  "),
+            tab_span(&format!("1 songs ({})", app.tracks.len()), app.search_tab == SearchTab::Songs),
+            Span::styled("  ·  ", Style::default().fg(COL_BORDER)),
+            tab_span(&format!("2 artists ({})", app.artists.len()), app.search_tab == SearchTab::Artists),
+            Span::styled("  ·  ", Style::default().fg(COL_BORDER)),
+            tab_span(&format!("3 albums ({})", app.albums.len()), app.search_tab == SearchTab::Albums),
+        ]))
+    } else {
+        None
+    };
+
     match app.search_tab {
-        crate::app::SearchTab::Songs => {
-            if app.tracks.is_empty() {
+        SearchTab::Songs => {
+            let filter_lc = app.list_filter.trim().to_lowercase();
+            let tracks_snapshot: Vec<Track> = app.tracks.clone();
+            let mut indexed: Vec<(usize, &Track)> = tracks_snapshot
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| matches_filter(t, &filter_lc))
+                .collect();
+            sort_tracks(&mut indexed, app.sort_col, app.sort_order);
+
+            if !tracks_snapshot.is_empty() {
+                app.selected = app.selected.min(tracks_snapshot.len() - 1);
+            } else {
                 app.selected = 0;
                 app.scroll = 0;
-                let hint = if app.searching {
-                    "Searching..."
-                } else {
-                    &app.status_msg
-                };
-                frame.render_widget(
-                    Paragraph::new(format!(" {}", truncate(&sanitize_text(hint), inner_w)))
-                        .style(Style::default().add_modifier(Modifier::DIM)),
-                    inner,
-                );
+            }
+
+            let empty_title = if app.searching {
+                "searching..."
+            } else if !filter_lc.is_empty() {
+                "no matching tracks"
+            } else {
+                "no tracks found"
+            };
+            let empty_hint = if !filter_lc.is_empty() {
+                "press esc to clear filter"
+            } else {
+                "press ctrl+f to search youtube music"
+            };
+            let cur_id = app.current_track.as_ref().map(|t| t.id.clone());
+            render_track_table_panel(
+                frame,
+                app,
+                area,
+                &title,
+                None,
+                tab_line,
+                &indexed,
+                Some(app.selected),
+                cur_id.as_deref(),
+                None,
+                None,
+                empty_title,
+                empty_hint,
+                None,
+                true,
+            );
+        }
+        SearchTab::Artists | SearchTab::Albums => {
+            let block = box_block(String::new(), true);
+            let inner = block.inner(area);
+            frame.render_widget(block, area);
+            if inner.height < 3 || inner.width < 12 {
                 return;
             }
-            app.selected = app.selected.min(app.tracks.len() - 1);
-            if app.selected < app.scroll {
-                app.scroll = app.selected;
-            } else if app.selected >= app.scroll + inner_h {
-                app.scroll = app.selected + 1 - inner_h;
-            }
-            let mut lines = Vec::with_capacity(inner_h);
-            for (idx, t) in app.tracks.iter().enumerate().skip(app.scroll).take(inner_h) {
-                let is_sel = idx == app.selected;
-                let is_cur = app.current_track.as_ref().is_some_and(|c| c.id == t.id);
-                let star = app.store.is_saved(&t.id);
-                let line = format_track_line(t, is_sel, is_cur, star, false, inner_w);
-                let style = if is_sel {
-                    Style::default().add_modifier(Modifier::REVERSED)
-                } else if is_cur {
-                    Style::default().add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default()
-                };
-                lines.push(Line::from(Span::styled(format!(" {line}"), style)));
-            }
-            frame.render_widget(Paragraph::new(lines), inner);
-        }
-        crate::app::SearchTab::Artists | crate::app::SearchTab::Albums => {
-            let items = if app.search_tab == crate::app::SearchTab::Artists {
+            let pad_x: u16 = if inner.width >= 32 { 2 } else { 1 };
+            let pad_s = " ".repeat(pad_x as usize);
+            let cw = inner.width.saturating_sub(pad_x * 2) as usize;
+            let items = if app.search_tab == SearchTab::Artists {
                 &app.artists
             } else {
                 &app.albums
             };
+            let kind_lbl = if app.search_tab == SearchTab::Artists {
+                "artists"
+            } else {
+                "albums"
+            };
+
+            let mut y = inner.y;
+            let hdr = Line::from(vec![
+                Span::raw(pad_s.clone()),
+                Span::styled(
+                    truncate(&sanitize_text(&title.to_lowercase()), cw.saturating_sub(8)),
+                    Style::default().fg(COL_TEXT).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("  "),
+                Span::styled(
+                    format!("{} {kind_lbl}", items.len()),
+                    Style::default().fg(COL_MUTED),
+                ),
+            ]);
+            frame.render_widget(
+                Paragraph::new(hdr).style(Style::default().bg(COL_PANEL)),
+                Rect::new(inner.x, y, inner.width, 1),
+            );
+            y += 1;
+
+            if let Some(sub) = tab_line {
+                frame.render_widget(
+                    Paragraph::new(sub).style(Style::default().bg(COL_PANEL)),
+                    Rect::new(inner.x, y, inner.width, 1),
+                );
+                y += 1;
+            }
+
+            let div = Line::from(vec![
+                Span::raw(pad_s.clone()),
+                Span::styled("─".repeat(cw), Style::default().fg(COL_BORDER)),
+            ]);
+            frame.render_widget(
+                Paragraph::new(div).style(Style::default().bg(COL_PANEL)),
+                Rect::new(inner.x, y, inner.width, 1),
+            );
+            y += 1;
+
+            let list_h = (inner.y + inner.height).saturating_sub(y) as usize;
+            if list_h == 0 {
+                return;
+            }
             if items.is_empty() {
-                app.selected = 0;
-                app.scroll = 0;
-                let hint = if app.searching {
-                    "Searching..."
-                } else if app.search_tab == crate::app::SearchTab::Artists {
-                    "No artists found"
+                let msg = if app.searching {
+                    "searching..."
                 } else {
-                    "No albums found"
+                    "no items found"
                 };
                 frame.render_widget(
-                    Paragraph::new(format!(" {}", truncate(hint, inner_w)))
-                        .style(Style::default().add_modifier(Modifier::DIM)),
-                    inner,
+                    Paragraph::new(Line::from(vec![
+                        Span::raw(pad_s),
+                        Span::styled(msg, Style::default().fg(COL_MUTED)),
+                    ]))
+                    .style(Style::default().bg(COL_PANEL)),
+                    Rect::new(inner.x, y, inner.width, list_h as u16),
                 );
                 return;
             }
+
             app.selected = app.selected.min(items.len() - 1);
             if app.selected < app.scroll {
                 app.scroll = app.selected;
-            } else if app.selected >= app.scroll + inner_h {
-                app.scroll = app.selected + 1 - inner_h;
+            } else if app.selected >= app.scroll + list_h {
+                app.scroll = app.selected + 1 - list_h;
             }
-            let icon = if app.search_tab == crate::app::SearchTab::Artists { "●" } else { "▣" };
-            let mut lines = Vec::with_capacity(inner_h);
-            for (idx, item) in items.iter().enumerate().skip(app.scroll).take(inner_h) {
+
+            let mut lines = Vec::with_capacity(list_h);
+            for (idx, item) in items.iter().enumerate().skip(app.scroll).take(list_h) {
                 let is_sel = idx == app.selected;
-                let left = format!("{icon} {}", sanitize_text(&item.name));
+                let bg = if is_sel { COL_ROW_ACTIVE } else { COL_PANEL };
+                let left = sanitize_text(&item.name);
                 let right = sanitize_text(&item.subtitle);
-                let rw = right.chars().count().min(inner_w / 2);
-                let lw = inner_w.saturating_sub(rw + 2);
-                let line = format!("{}  {}", pad_right(&left, lw), truncate(&right, rw));
-                let style = if is_sel {
-                    Style::default().add_modifier(Modifier::REVERSED)
-                } else {
-                    Style::default()
-                };
-                lines.push(Line::from(Span::styled(format!(" {line}"), style)));
+                let rw = right.chars().count().min(cw / 2);
+                let lw = cw.saturating_sub(rw + 6);
+                let num_s = format!("{:02}  ", idx + 1);
+                let row_right = truncate(&right, rw);
+                let row_left = pad_right(&left, lw);
+                let used = pad_x as usize + num_s.len() + row_left.chars().count() + 2 + row_right.chars().count();
+                let tail = inner.width as usize - used.min(inner.width as usize);
+                lines.push(Line::from(vec![
+                    Span::styled(pad_s.clone(), Style::default().bg(bg)),
+                    Span::styled(num_s, Style::default().bg(bg).fg(COL_MUTED)),
+                    Span::styled(
+                        row_left,
+                        if is_sel {
+                            Style::default().bg(bg).fg(COL_TEXT).add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().bg(bg).fg(COL_TEXT)
+                        },
+                    ),
+                    Span::styled("  ", Style::default().bg(bg)),
+                    Span::styled(
+                        row_right,
+                        Style::default().bg(bg).fg(if is_sel { COL_TEXT } else { COL_MUTED }),
+                    ),
+                    Span::styled(" ".repeat(tail), Style::default().bg(bg)),
+                ]));
             }
-            frame.render_widget(Paragraph::new(lines), inner);
+            frame.render_widget(
+                Paragraph::new(lines).style(Style::default().bg(COL_PANEL)),
+                Rect::new(inner.x, y, inner.width, list_h as u16),
+            );
         }
     }
 }
 
 fn render_queue(frame: &mut Frame, app: &mut App, area: Rect) {
-    let title = if app.queue.is_empty() {
-        "Track Queue".to_string()
+    let filter_lc = app.list_filter.trim().to_lowercase();
+    let queue_snapshot: Vec<Track> = app.queue.clone();
+    let mut rows: Vec<(usize, &Track)> = queue_snapshot
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| matches_filter(t, &filter_lc))
+        .collect();
+    sort_tracks(&mut rows, app.sort_col, app.sort_order);
+
+    if !queue_snapshot.is_empty() {
+        app.queue_idx = app.queue_idx.min(queue_snapshot.len() - 1);
     } else {
-        format!(
-            "Track Queue ({} tracks · {} upcoming)",
-            app.queue.len(),
-            app.upcoming_count()
-        )
-    };
-    let block = box_block(title, true);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    let inner_h = inner.height as usize;
-    let inner_w = inner.width.saturating_sub(2) as usize;
-    if inner_h == 0 || inner_w < 8 {
-        return;
-    }
-
-    if app.queue.is_empty() {
         app.queue_idx = 0;
         app.queue_scroll = 0;
-        let pad_top = inner_h.saturating_sub(2) / 2;
-        let mut lines = vec![Line::raw(""); pad_top];
-        lines.push(Line::from(Span::styled(
-            format!(" {}", truncate("Playback queue is empty", inner_w)),
-            Style::default().add_modifier(Modifier::BOLD | Modifier::DIM),
-        )));
-        if inner_h >= 2 {
-            lines.push(Line::from(Span::styled(
-                format!(
-                    " {}",
-                    truncate("Press e on any track to queue it, or Enter to play", inner_w)
-                ),
-                Style::default().add_modifier(Modifier::DIM),
-            )));
-        }
-        frame.render_widget(Paragraph::new(lines), inner);
+    }
+
+    let total_secs = track_total_seconds(rows.iter().map(|(_, t)| *t));
+    let stats = format!(
+        "{} tracks · {} upcoming · {}",
+        format_count(rows.len()),
+        app.upcoming_count(),
+        format_total_duration(total_secs)
+    );
+    let cur_key = app.current_index;
+    render_track_table_panel(
+        frame,
+        app,
+        area,
+        "queue",
+        Some(stats),
+        None,
+        &rows,
+        Some(app.queue_idx),
+        None,
+        cur_key,
+        cur_key,
+        if filter_lc.is_empty() {
+            "playback queue is empty"
+        } else {
+            "no matching tracks"
+        },
+        if filter_lc.is_empty() {
+            "press e on any track to queue it, or enter to play"
+        } else {
+            "press esc to clear filter"
+        },
+        Some("K/J reorder · d remove · C clear upcoming · Enter play · S save"),
+        true,
+    );
+}
+
+fn render_lyrics(frame: &mut Frame, app: &App, area: Rect) {
+    let block = box_block(String::new(), true);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height < 3 || inner.width < 12 {
         return;
     }
 
-    app.queue_idx = app.queue_idx.min(app.queue.len() - 1);
-    let show_footer = inner_h >= 4;
-    let list_h = if show_footer { inner_h - 1 } else { inner_h };
+    let pad_x: u16 = if inner.width >= 32 { 2 } else { 1 };
+    let pad_s = " ".repeat(pad_x as usize);
+    let cw = inner.width.saturating_sub(pad_x * 2) as usize;
+    let subtitle = app
+        .current_track
+        .as_ref()
+        .map(|t| format!("{} — {}", sanitize_text(&t.title), sanitize_text(&t.artist)))
+        .unwrap_or_default();
 
-    if app.queue_idx < app.queue_scroll {
-        app.queue_scroll = app.queue_idx;
-    } else if app.queue_idx >= app.queue_scroll + list_h {
-        app.queue_scroll = app.queue_idx + 1 - list_h;
-    }
+    let hdr = Line::from(vec![
+        Span::raw(pad_s.clone()),
+        Span::styled(
+            "lyrics",
+            Style::default().fg(COL_TEXT).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(
+            truncate(&subtitle, cw.saturating_sub(8)),
+            Style::default().fg(COL_MUTED),
+        ),
+    ]);
+    frame.render_widget(
+        Paragraph::new(hdr).style(Style::default().bg(COL_PANEL)),
+        Rect::new(inner.x, inner.y, inner.width, 1),
+    );
+    let div = Line::from(vec![
+        Span::raw(pad_s.clone()),
+        Span::styled("─".repeat(cw), Style::default().fg(COL_BORDER)),
+    ]);
+    frame.render_widget(
+        Paragraph::new(div).style(Style::default().bg(COL_PANEL)),
+        Rect::new(inner.x, inner.y + 1, inner.width, 1),
+    );
 
-    let mut lines = Vec::with_capacity(inner_h);
-    let num_w = app.queue.len().to_string().len().max(2);
-    for (idx, t) in app.queue.iter().enumerate().skip(app.queue_scroll).take(list_h) {
-        let is_sel = idx == app.queue_idx;
-        let is_cur = app.current_index == Some(idx);
-        let is_past = app.current_index.is_some_and(|cur| idx < cur);
-        let star = if app.store.is_saved(&t.id) { "★ " } else { "  " };
-        let prefix = if is_cur {
-            "▶ "
-        } else if is_sel {
-            "▸ "
-        } else {
-            "  "
-        };
-        let slot_tag = if is_cur { "NOW " } else { "    " };
-        let dur_w = 7;
-        let art_w = (inner_w / 4).clamp(10, 22);
-        let meta_prefix_w = 2 + num_w + 2 + slot_tag.len() + 2;
-        let title_w = inner_w.saturating_sub(meta_prefix_w + dur_w + art_w + 4).max(8);
-        let dur_str = t.duration_str();
-        let clean_title = sanitize_text(&t.title);
-        let clean_artist = sanitize_text(&t.artist);
-        let row_text = truncate(
-            &format!(
-                "{prefix}{:>num_w$}. {slot_tag}{star}{}  {}  {:>5}",
-                idx + 1,
-                pad_right(&clean_title, title_w),
-                pad_right(&clean_artist, art_w),
-                dur_str
+    let body_y = inner.y + 2;
+    let body_h = inner.height.saturating_sub(2) as usize;
+    let mut lines: Vec<Line> = Vec::new();
+    if app.current_track.is_none() {
+        lines.push(Line::from(vec![
+            Span::raw(pad_s),
+            Span::styled(
+                "play a track to load synced lyrics",
+                Style::default().fg(COL_MUTED),
             ),
-            inner_w,
-        );
-        let style = if is_sel {
-            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
-        } else if is_cur {
-            Style::default().add_modifier(Modifier::BOLD)
-        } else if is_past {
-            Style::default().add_modifier(Modifier::DIM)
-        } else {
-            Style::default()
-        };
-        lines.push(Line::from(Span::styled(format!(" {row_text}"), style)));
-    }
-
-    if show_footer {
-        while lines.len() < list_h {
-            lines.push(Line::raw(""));
+        ]));
+    } else if app.lyrics_loading {
+        lines.push(Line::from(vec![
+            Span::raw(pad_s),
+            Span::styled("fetching lyrics...", Style::default().fg(COL_MUTED)),
+        ]));
+    } else if let Some(err) = &app.lyrics_error {
+        lines.push(Line::from(vec![
+            Span::raw(pad_s),
+            Span::styled(truncate(err, cw), Style::default().fg(COL_MUTED)),
+        ]));
+    } else {
+        match &app.lyrics_data {
+            Some(LyricsData::Synced(items)) => {
+                let active = active_lyric_index(items, app.state.position);
+                let center = active.unwrap_or(0);
+                let start = center.saturating_sub(body_h / 2);
+                let end = (start + body_h).min(items.len());
+                for (i, item) in items[start..end].iter().enumerate() {
+                    let real_idx = start + i;
+                    let is_cur = active == Some(real_idx);
+                    let text = if item.text.is_empty() {
+                        "· · ·"
+                    } else {
+                        &item.text
+                    };
+                    if is_cur {
+                        lines.push(Line::from(vec![
+                            Span::raw(pad_s.clone()),
+                            Span::styled("● ", Style::default().fg(COL_ACCENT)),
+                            Span::styled(
+                                truncate(text, cw.saturating_sub(2)),
+                                Style::default().fg(COL_TEXT).add_modifier(Modifier::BOLD),
+                            ),
+                        ]));
+                    } else {
+                        lines.push(Line::from(vec![
+                            Span::raw(pad_s.clone()),
+                            Span::styled(
+                                truncate(&format!("  {text}"), cw),
+                                Style::default().fg(COL_MUTED),
+                            ),
+                        ]));
+                    }
+                }
+            }
+            Some(LyricsData::Plain(items)) => {
+                for item in items.iter().take(body_h) {
+                    lines.push(Line::from(vec![
+                        Span::raw(pad_s.clone()),
+                        Span::styled(truncate(item, cw), Style::default().fg(COL_TEXT)),
+                    ]));
+                }
+            }
+            Some(LyricsData::NotFound) | None => {
+                lines.push(Line::from(vec![
+                    Span::raw(pad_s),
+                    Span::styled(
+                        "no lyrics found for this track",
+                        Style::default().fg(COL_MUTED),
+                    ),
+                ]));
+            }
         }
-        lines.push(Line::from(Span::styled(
-            format!(
-                " {}",
-                truncate(
-                    "K/J reorder · d remove · C clear upcoming · Enter play · S save",
-                    inner_w
-                )
-            ),
-            Style::default().add_modifier(Modifier::DIM),
-        )));
     }
-    frame.render_widget(Paragraph::new(lines), inner);
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(COL_PANEL)),
+        Rect::new(inner.x, body_y, inner.width, body_h as u16),
+    );
 }
 
 fn render_playlists(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -932,17 +1648,13 @@ fn render_playlists(frame: &mut Frame, app: &mut App, area: Rect) {
     app.playlist_list_bounds = None;
     app.playlist_tracks_bounds = None;
     if area.width >= 70 {
-        let left_w = ((area.width as usize * 36) / 100).clamp(26, 38) as u16;
+        let left_w = ((area.width as usize * 34) / 100).clamp(24, 34) as u16;
         let cols = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Length(left_w),
-                Constraint::Length(1),
-                Constraint::Min(10),
-            ])
+            .constraints([Constraint::Length(left_w), Constraint::Min(10)])
             .split(area);
         app.playlist_list_bounds = Some(cols[0]);
-        app.playlist_tracks_bounds = Some(cols[2]);
+        app.playlist_tracks_bounds = Some(cols[1]);
         render_playlists_list_pane(
             frame,
             app,
@@ -952,7 +1664,7 @@ fn render_playlists(frame: &mut Frame, app: &mut App, area: Rect) {
         render_playlist_tracks_pane(
             frame,
             app,
-            cols[2],
+            cols[1],
             current_pl.as_ref(),
             app.playlist_focus == PlaylistFocus::Tracks,
         );
@@ -967,62 +1679,121 @@ fn render_playlists(frame: &mut Frame, app: &mut App, area: Rect) {
 
 fn render_playlists_list_pane(frame: &mut Frame, app: &mut App, area: Rect, active: bool) {
     let playlists = app.store.playlists();
-    let block = box_block(format!("Playlists ({})", playlists.len()), active);
+    let block = box_block(String::new(), active);
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    if inner.height < 3 || inner.width < 10 {
+        return;
+    }
 
-    let inner_h = inner.height as usize;
-    let inner_w = inner.width.saturating_sub(2) as usize;
-    if inner_h == 0 {
+    let pad_x: u16 = if inner.width >= 26 { 2 } else { 1 };
+    let pad_s = " ".repeat(pad_x as usize);
+    let cw = inner.width.saturating_sub(pad_x * 2) as usize;
+
+    let hdr = Line::from(vec![
+        Span::raw(pad_s.clone()),
+        Span::styled(
+            "playlists",
+            Style::default().fg(COL_TEXT).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(format!("{}", playlists.len()), Style::default().fg(COL_MUTED)),
+    ]);
+    frame.render_widget(
+        Paragraph::new(hdr).style(Style::default().bg(COL_PANEL)),
+        Rect::new(inner.x, inner.y, inner.width, 1),
+    );
+    let div = Line::from(vec![
+        Span::raw(pad_s.clone()),
+        Span::styled("─".repeat(cw), Style::default().fg(COL_BORDER)),
+    ]);
+    frame.render_widget(
+        Paragraph::new(div).style(Style::default().bg(COL_PANEL)),
+        Rect::new(inner.x, inner.y + 1, inner.width, 1),
+    );
+
+    let list_y = inner.y + 2;
+    let list_h = inner.height.saturating_sub(2) as usize;
+    if list_h == 0 {
         return;
     }
 
     if playlists.is_empty() {
-        let pad_top = inner_h.saturating_sub(2) / 2;
+        let pad_top = list_h.saturating_sub(2) / 2;
         let mut lines = vec![Line::raw(""); pad_top];
-        lines.push(Line::from(Span::styled(
-            format!(" {}", truncate("No playlists yet", inner_w)),
-            Style::default().add_modifier(Modifier::BOLD | Modifier::DIM),
-        )));
-        if inner_h >= 2 {
-            lines.push(Line::from(Span::styled(
-                format!(" {}", truncate("Press c to create one", inner_w)),
-                Style::default().add_modifier(Modifier::DIM),
-            )));
+        lines.push(Line::from(vec![
+            Span::raw(pad_s.clone()),
+            Span::styled("no playlists yet", Style::default().fg(COL_MUTED)),
+        ]));
+        if list_h >= 2 {
+            lines.push(Line::from(vec![
+                Span::raw(pad_s),
+                Span::styled("press c to create one", Style::default().fg(COL_MUTED)),
+            ]));
         }
-        frame.render_widget(Paragraph::new(lines), inner);
+        frame.render_widget(
+            Paragraph::new(lines).style(Style::default().bg(COL_PANEL)),
+            Rect::new(inner.x, list_y, inner.width, list_h as u16),
+        );
         return;
     }
 
     app.playlist_idx = app.playlist_idx.min(playlists.len() - 1);
-    let scroll = if app.playlist_idx >= inner_h {
-        app.playlist_idx + 1 - inner_h
+    let scroll = if app.playlist_idx >= list_h {
+        app.playlist_idx + 1 - list_h
     } else {
         0
     };
 
-    let mut lines = Vec::with_capacity(inner_h);
-    for (idx, pl) in playlists.iter().enumerate().skip(scroll).take(inner_h) {
+    let mut lines = Vec::with_capacity(list_h);
+    for (idx, pl) in playlists.iter().enumerate().skip(scroll).take(list_h) {
         let is_sel = idx == app.playlist_idx;
         let is_active = app.active_playlist_name.as_deref() == Some(&pl.name);
-        let prefix = if is_sel { "▸ " } else { "  " };
-        let badge = if is_active { "● " } else { "  " };
-        let count_s = format!("({})", pl.tracks.len());
-        let name_w = inner_w.saturating_sub(count_s.len() + 5).max(6);
-        let line = format!(
-            " {prefix}{badge}{} {count_s}",
-            pad_right(&sanitize_text(&pl.name), name_w)
-        );
-        let style = if is_sel && active {
-            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
-        } else if is_sel || is_active {
-            Style::default().add_modifier(Modifier::BOLD)
+        let bg = if is_sel && active {
+            COL_ROW_ACTIVE
         } else {
-            Style::default()
+            COL_PANEL
         };
-        lines.push(Line::from(Span::styled(truncate(&line, inner_w + 1), style)));
+        let dot = if is_active { "● " } else { "  " };
+        let count_s = format!("{}", pl.tracks.len());
+        let name_w = cw.saturating_sub(count_s.len() + 3).max(4);
+        let name_str = pad_right(&sanitize_text(&pl.name.to_lowercase()), name_w);
+        let used = pad_x as usize + 2 + name_w + 1 + count_s.len();
+        let tail = (inner.width as usize).saturating_sub(used);
+
+        lines.push(Line::from(vec![
+            Span::styled(pad_s.clone(), Style::default().bg(bg)),
+            Span::styled(
+                dot,
+                Style::default()
+                    .bg(bg)
+                    .fg(if is_active { COL_ACCENT } else { COL_MUTED }),
+            ),
+            Span::styled(
+                name_str,
+                if is_sel || is_active {
+                    Style::default()
+                        .bg(bg)
+                        .fg(COL_TEXT)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().bg(bg).fg(COL_MUTED)
+                },
+            ),
+            Span::styled(" ", Style::default().bg(bg)),
+            Span::styled(
+                count_s,
+                Style::default()
+                    .bg(bg)
+                    .fg(if is_sel { COL_TEXT } else { COL_MUTED }),
+            ),
+            Span::styled(" ".repeat(tail), Style::default().bg(bg)),
+        ]));
     }
-    frame.render_widget(Paragraph::new(lines), inner);
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(COL_PANEL)),
+        Rect::new(inner.x, list_y, inner.width, list_h as u16),
+    );
 }
 
 fn render_playlist_tracks_pane(
@@ -1033,213 +1804,72 @@ fn render_playlist_tracks_pane(
     active: bool,
 ) {
     let Some(pl) = pl else {
-        let block = box_block("Playlist Tracks".to_string(), active);
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        frame.render_widget(
-            Paragraph::new(" No playlist selected").style(Style::default().add_modifier(Modifier::DIM)),
-            inner,
+        let empty: Vec<(usize, &Track)> = Vec::new();
+        render_track_table_panel(
+            frame,
+            app,
+            area,
+            "playlist",
+            Some("0 tracks".to_string()),
+            None,
+            &empty,
+            None,
+            None,
+            None,
+            None,
+            "no playlist selected",
+            "select a playlist or press c to create one",
+            None,
+            active,
         );
         return;
     };
 
-    let block = box_block(
-        format!("{} ({})", sanitize_text(&pl.name), pl.tracks.len()),
+    let filter_lc = app.list_filter.trim().to_lowercase();
+    let tracks_snapshot: Vec<Track> = pl.tracks.clone();
+    let mut rows: Vec<(usize, &Track)> = tracks_snapshot
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| matches_filter(t, &filter_lc))
+        .collect();
+    sort_tracks(&mut rows, app.sort_col, app.sort_order);
+
+    if !tracks_snapshot.is_empty() {
+        app.playlist_track_idx = app.playlist_track_idx.min(tracks_snapshot.len() - 1);
+    } else {
+        app.playlist_track_idx = 0;
+    }
+
+    let cur_id = app.current_track.as_ref().map(|t| t.id.clone());
+    render_track_table_panel(
+        frame,
+        app,
+        area,
+        &pl.name,
+        None,
+        None,
+        &rows,
+        if active {
+            Some(app.playlist_track_idx)
+        } else {
+            None
+        },
+        cur_id.as_deref(),
+        None,
+        None,
+        if filter_lc.is_empty() {
+            "playlist is empty"
+        } else {
+            "no matching tracks"
+        },
+        if filter_lc.is_empty() {
+            "press a on any track to add it here"
+        } else {
+            "press esc to clear filter"
+        },
+        None,
         active,
     );
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    let inner_h = inner.height as usize;
-    let inner_w = inner.width.saturating_sub(2) as usize;
-    if inner_h == 0 {
-        return;
-    }
-
-    if pl.tracks.is_empty() {
-        let pad_top = inner_h.saturating_sub(2) / 2;
-        let mut lines = vec![Line::raw(""); pad_top];
-        lines.push(Line::from(Span::styled(
-            format!(" {}", truncate("Playlist is empty", inner_w)),
-            Style::default().add_modifier(Modifier::BOLD | Modifier::DIM),
-        )));
-        if inner_h >= 2 {
-            lines.push(Line::from(Span::styled(
-                format!(" {}", truncate("Press a on any track to add it here", inner_w)),
-                Style::default().add_modifier(Modifier::DIM),
-            )));
-        }
-        frame.render_widget(Paragraph::new(lines), inner);
-        return;
-    }
-
-    app.playlist_track_idx = app.playlist_track_idx.min(pl.tracks.len() - 1);
-    let scroll = if app.playlist_track_idx >= inner_h {
-        app.playlist_track_idx + 1 - inner_h
-    } else {
-        0
-    };
-
-    let mut lines = Vec::with_capacity(inner_h);
-    for (idx, t) in pl.tracks.iter().enumerate().skip(scroll).take(inner_h) {
-        let is_sel = idx == app.playlist_track_idx;
-        let is_cur = app.current_track.as_ref().is_some_and(|c| c.id == t.id);
-        let star = app.store.is_saved(&t.id);
-        let line = format_track_line(t, is_sel, is_cur, star, false, inner_w);
-        let style = if is_sel && active {
-            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
-        } else if is_cur || is_sel {
-            Style::default().add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-        };
-        lines.push(Line::from(Span::styled(format!(" {line}"), style)));
-    }
-    frame.render_widget(Paragraph::new(lines), inner);
-}
-
-fn format_track_line(
-    track: &Track,
-    is_sel: bool,
-    is_cur: bool,
-    is_saved: bool,
-    compact: bool,
-    inner_w: usize,
-) -> String {
-    let dur_w = if compact { 6 } else { 7 };
-    let art_w = if compact {
-        (inner_w / 4).clamp(8, 20)
-    } else {
-        (inner_w / 4).clamp(12, 24)
-    };
-    let title_w = inner_w.saturating_sub(dur_w + art_w + 8).max(8);
-    let star = if is_saved { "★ " } else { "  " };
-    let prefix = if is_cur {
-        "▶ "
-    } else if is_sel {
-        "▸ "
-    } else {
-        "  "
-    };
-    let dur_str = track.duration_str();
-    let pad_dur = dur_w.saturating_sub(if compact { 1 } else { 2 });
-    let clean_title = sanitize_text(&track.title);
-    let clean_artist = sanitize_text(&track.artist);
-    truncate(
-        &format!(
-            "{prefix}{star}{}  {}  {:>pad_dur$}",
-            pad_right(&clean_title, title_w),
-            pad_right(&clean_artist, art_w),
-            dur_str
-        ),
-        inner_w,
-    )
-}
-
-fn render_now_playing(frame: &mut Frame, app: &mut App, area: Rect) {
-    let title = if app.volume_mode {
-        "Now Playing · Volume"
-    } else {
-        "Now Playing"
-    };
-    let block = box_block(
-        title.to_string(),
-        app.current_track.is_some() || app.volume_mode,
-    );
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    app.progress_bounds = None;
-    app.play_btn_bounds = None;
-
-    let iw = inner.width.saturating_sub(2) as usize;
-    let vol_s = format_volume_slider(
-        app.state.volume,
-        app.state.muted,
-        app.volume_mode,
-        if area.width >= 68 { 10 } else { 6 },
-    );
-    let vol_style = if app.volume_mode {
-        Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
-    } else if app.state.muted {
-        Style::default().add_modifier(Modifier::BOLD)
-    } else {
-        Style::default()
-    };
-
-    if let Some(track) = &app.current_track {
-        let icon = if app.state.paused { "▶" } else { "⏸" };
-        if inner.height >= 1 && inner.width >= 3 {
-            app.play_btn_bounds = Some(Rect::new(inner.x + 1, inner.y, 2, 1));
-        }
-        let np_line = format!(
-            " {icon} {} — {}",
-            sanitize_text(&track.title),
-            sanitize_text(&track.artist)
-        );
-        let pos_s = format_time(app.state.position);
-        let total_dur = if app.state.duration > 0.0 {
-            app.state.duration
-        } else {
-            track.duration.unwrap_or(0) as f64
-        };
-        let dur_s = format_time(total_dur);
-        let vol_len = vol_s.chars().count();
-        let bar_w = iw
-            .saturating_sub(pos_s.len() + dur_s.len() + vol_len + 8)
-            .max(6);
-        let ratio = if app.state.duration.is_finite()
-            && app.state.position.is_finite()
-            && app.state.duration > 0.0
-        {
-            (app.state.position / app.state.duration).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let filled = ((bar_w as f64) * ratio) as usize;
-        let bar = format!("{}{}", "━".repeat(filled), "─".repeat(bar_w - filled));
-        if inner.height >= 2 && bar_w > 0 {
-            let bar_x = inner.x + (format!(" {pos_s} ").chars().count() as u16);
-            app.progress_bounds = Some(Rect::new(bar_x, inner.y + 1, bar_w as u16, 1));
-        }
-        let prog_prefix = format!(" {pos_s} {bar} {dur_s}");
-        let max_prog = iw.saturating_sub(vol_len + 2);
-        let clipped_prog = truncate(&prog_prefix, max_prog);
-        let gap = (iw + 1).saturating_sub(clipped_prog.chars().count() + vol_len);
-        frame.render_widget(
-            Paragraph::new(vec![
-                Line::from(Span::styled(
-                    truncate(&np_line, iw + 1),
-                    Style::default().add_modifier(Modifier::BOLD),
-                )),
-                Line::from(vec![
-                    Span::raw(clipped_prog),
-                    Span::raw(" ".repeat(gap)),
-                    Span::styled(vol_s, vol_style),
-                ]),
-            ]),
-            inner,
-        );
-    } else {
-        let vol_len = vol_s.chars().count();
-        let avail_status = iw.saturating_sub(vol_len + 3).max(10);
-        let clipped_status = format!(" {}", truncate(&sanitize_text(&app.status_msg), avail_status));
-        let gap = (iw + 1).saturating_sub(clipped_status.chars().count() + vol_len);
-        let mut lines = vec![Line::from(vec![
-            Span::styled(clipped_status, Style::default().add_modifier(Modifier::DIM)),
-            Span::raw(" ".repeat(gap)),
-            Span::styled(vol_s, vol_style),
-        ])];
-        if app.volume_mode {
-            lines.push(Line::from(Span::styled(
-                format!(
-                    " {}",
-                    truncate("←/→ adjust · 0-9 preset · m mute · Esc done", iw)
-                ),
-                Style::default().add_modifier(Modifier::DIM),
-            )));
-        }
-        frame.render_widget(Paragraph::new(lines), inner);
-    }
 }
 
 fn centered_rect(mw: u16, mh: u16, area: Rect) -> Rect {
@@ -1248,6 +1878,60 @@ fn centered_rect(mw: u16, mh: u16, area: Rect) -> Rect {
     let x = area.x + (area.width.saturating_sub(w)) / 2;
     let y = area.y + (area.height.saturating_sub(h)) / 2;
     Rect::new(x, y, w, h)
+}
+
+fn render_devices_modal(frame: &mut Frame, app: &App, area: Rect) {
+    let w = area.width.saturating_sub(6).clamp(36, 48);
+    let h = (app.devices.len().max(1) as u16 + 4).min(area.height.saturating_sub(4));
+    let rect = centered_rect(w, h, area);
+    frame.render_widget(Clear, rect);
+    let block = box_block("audio devices".to_string(), true);
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    let lines: Vec<Line> = if app.devices.is_empty() {
+        vec![Line::from(Span::styled(
+            "  loading devices...",
+            Style::default().fg(COL_MUTED),
+        ))]
+    } else {
+        app.devices
+            .iter()
+            .enumerate()
+            .map(|(i, d)| {
+                let sel = i == app.device_idx;
+                let bg = if sel { COL_ROW_ACTIVE } else { COL_PANEL };
+                let dot = if d.active { "● " } else { "  " };
+                let txt = truncate(
+                    &format!("{} ({})", d.label, d.name),
+                    inner.width.saturating_sub(4) as usize,
+                );
+                let tail = (inner.width as usize).saturating_sub(3 + txt.chars().count());
+                Line::from(vec![
+                    Span::styled(" ", Style::default().bg(bg)),
+                    Span::styled(dot, Style::default().bg(bg).fg(COL_ACCENT)),
+                    Span::styled(
+                        txt,
+                        if sel {
+                            Style::default()
+                                .bg(bg)
+                                .fg(COL_TEXT)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default()
+                                .bg(bg)
+                                .fg(if d.active { COL_ACCENT } else { COL_MUTED })
+                        },
+                    ),
+                    Span::styled(" ".repeat(tail), Style::default().bg(bg)),
+                ])
+            })
+            .collect()
+    };
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(COL_PANEL)),
+        inner,
+    );
 }
 
 fn render_prompt_modal(frame: &mut Frame, app: &App, area: Rect) {
@@ -1260,11 +1944,10 @@ fn render_prompt_modal(frame: &mut Frame, app: &App, area: Rect) {
         app.tracks.len()
     };
     let title = match mode {
-        PromptMode::CreatePlaylist => "Create New Playlist".to_string(),
-        PromptMode::SaveQueue => format!("Save Queue ({q_len} tracks) as Playlist"),
-        PromptMode::AddNewPlaylist => "New Playlist Name".to_string(),
+        PromptMode::CreatePlaylist => "create playlist".to_string(),
+        PromptMode::SaveQueue => format!("save queue ({q_len} tracks)"),
+        PromptMode::AddNewPlaylist => "new playlist".to_string(),
     };
-    let label = "Name:";
     let display_val = sanitize_text(&app.prompt_text);
     let mw = area.width.saturating_sub(6).clamp(36, 62);
     if area.height < 8 || mw < 28 {
@@ -1279,22 +1962,23 @@ fn render_prompt_modal(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(Span::styled(
-                format!(" {}", truncate(label, iw)),
-                Style::default().add_modifier(Modifier::DIM),
+                format!(" {}", truncate("name", iw)),
+                Style::default().fg(COL_MUTED),
             )),
             Line::from(Span::styled(
                 format!(" {}", truncate(&format!("› {display_val}▏"), iw)),
-                Style::default().add_modifier(Modifier::BOLD),
+                Style::default().fg(COL_TEXT).add_modifier(Modifier::BOLD),
             )),
             Line::raw(""),
             Line::from(Span::styled(
                 format!(
                     " {}",
-                    truncate("Enter confirm · Ctrl+U clear · Esc cancel", iw)
+                    truncate("enter confirm · ctrl+u clear · esc cancel", iw)
                 ),
-                Style::default().add_modifier(Modifier::DIM),
+                Style::default().fg(COL_MUTED),
             )),
-        ]),
+        ])
+        .style(Style::default().bg(COL_PANEL)),
         inner,
     );
 }
@@ -1305,7 +1989,7 @@ fn render_add_picker_modal(frame: &mut Frame, app: &mut App, area: Rect) {
         .iter()
         .map(|pl| format!("{} ({})", sanitize_text(&pl.name), pl.tracks.len()))
         .collect();
-    items.push("+ Create new playlist...".to_string());
+    items.push("+ create new playlist...".to_string());
 
     let mw = area.width.saturating_sub(6).clamp(38, 58);
     let mh = (area.height.saturating_sub(2)).min((items.len() + 5) as u16);
@@ -1314,14 +1998,14 @@ fn render_add_picker_modal(frame: &mut Frame, app: &mut App, area: Rect) {
     }
     let modal = centered_rect(mw, mh, area);
     frame.render_widget(Clear, modal);
-    let block = box_block("Add Track to Playlist".to_string(), true);
+    let block = box_block("add to playlist".to_string(), true);
     let inner = block.inner(modal);
     frame.render_widget(block, modal);
     let iw = inner.width.saturating_sub(2) as usize;
     let track_label = app
         .add_target
         .as_ref()
-        .map(|t| format!("♪ {}", sanitize_text(&t.title)))
+        .map(|t| sanitize_text(&t.title))
         .unwrap_or_default();
 
     let list_h = inner.height.saturating_sub(2).max(1) as usize;
@@ -1334,31 +2018,49 @@ fn render_add_picker_modal(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let mut lines = vec![Line::from(Span::styled(
         format!(" {}", truncate(&track_label, iw)),
-        Style::default().add_modifier(Modifier::DIM),
+        Style::default().fg(COL_MUTED),
     ))];
     for i in 0..list_h {
         let idx = scroll + i;
         if let Some(item) = items.get(idx) {
             let is_sel = idx == app.add_picker_idx;
-            let prefix = if is_sel { "▸ " } else { "  " };
-            let style = if is_sel {
-                Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
-            } else {
-                Style::default()
-            };
-            lines.push(Line::from(Span::styled(
-                format!(" {}", truncate(&format!("{prefix}{item}"), iw)),
-                style,
-            )));
+            let bg = if is_sel { COL_ROW_ACTIVE } else { COL_PANEL };
+            let dot = if is_sel { "● " } else { "  " };
+            let txt = truncate(item, iw.saturating_sub(2));
+            let tail = (inner.width as usize).saturating_sub(3 + txt.chars().count());
+            lines.push(Line::from(vec![
+                Span::styled(" ", Style::default().bg(bg)),
+                Span::styled(
+                    dot,
+                    Style::default()
+                        .bg(bg)
+                        .fg(if is_sel { COL_ACCENT } else { COL_MUTED }),
+                ),
+                Span::styled(
+                    txt,
+                    if is_sel {
+                        Style::default()
+                            .bg(bg)
+                            .fg(COL_TEXT)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().bg(bg).fg(COL_TEXT)
+                    },
+                ),
+                Span::styled(" ".repeat(tail), Style::default().bg(bg)),
+            ]));
         } else {
             lines.push(Line::raw(""));
         }
     }
     lines.push(Line::from(Span::styled(
-        format!(" {}", truncate("j/k move · Enter add · Esc cancel", iw)),
-        Style::default().add_modifier(Modifier::DIM),
+        format!(" {}", truncate("j/k move · enter add · esc cancel", iw)),
+        Style::default().fg(COL_MUTED),
     )));
-    frame.render_widget(Paragraph::new(lines), inner);
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(COL_PANEL)),
+        inner,
+    );
 }
 
 fn render_history_modal(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -1373,7 +2075,7 @@ fn render_history_modal(frame: &mut Frame, app: &mut App, area: Rect) {
     }
     let modal = centered_rect(mw, mh, area);
     frame.render_widget(Clear, modal);
-    let block = box_block(format!("Search History ({})", matches.len()), true);
+    let block = box_block(format!("search history ({})", matches.len()), true);
     let inner = block.inner(modal);
     frame.render_widget(block, modal);
     let iw = inner.width.saturating_sub(2) as usize;
@@ -1381,13 +2083,13 @@ fn render_history_modal(frame: &mut Frame, app: &mut App, area: Rect) {
     let clean_filter = sanitize_text(&app.history_filter);
     let (filter_line, filter_style) = if clean_filter.is_empty() {
         (
-            "› ▏ Filter past searches...".to_string(),
-            Style::default().add_modifier(Modifier::DIM),
+            "› ▏ filter past searches...".to_string(),
+            Style::default().fg(COL_MUTED),
         )
     } else {
         (
             format!("› {clean_filter}▏"),
-            Style::default().add_modifier(Modifier::BOLD),
+            Style::default().fg(COL_TEXT).add_modifier(Modifier::BOLD),
         )
     };
 
@@ -1399,13 +2101,13 @@ fn render_history_modal(frame: &mut Frame, app: &mut App, area: Rect) {
 
     if matches.is_empty() {
         let empty_msg = if app.store.search_history().is_empty() {
-            "No saved searches yet"
+            "no saved searches yet"
         } else {
-            "No matching past searches"
+            "no matching past searches"
         };
         lines.push(Line::from(Span::styled(
             format!(" {}", truncate(empty_msg, iw)),
-            Style::default().add_modifier(Modifier::DIM),
+            Style::default().fg(COL_MUTED),
         )));
         while lines.len() <= list_h {
             lines.push(Line::raw(""));
@@ -1421,16 +2123,31 @@ fn render_history_modal(frame: &mut Frame, app: &mut App, area: Rect) {
             let idx = scroll + i;
             if let Some(q) = matches.get(idx) {
                 let is_sel = idx == app.history_idx;
-                let prefix = if is_sel { "▸ " } else { "  " };
-                let style = if is_sel {
-                    Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
-                } else {
-                    Style::default()
-                };
-                lines.push(Line::from(Span::styled(
-                    format!(" {}", truncate(&format!("{prefix}{}", sanitize_text(q)), iw)),
-                    style,
-                )));
+                let bg = if is_sel { COL_ROW_ACTIVE } else { COL_PANEL };
+                let dot = if is_sel { "● " } else { "  " };
+                let txt = truncate(&sanitize_text(q), iw.saturating_sub(2));
+                let tail = (inner.width as usize).saturating_sub(3 + txt.chars().count());
+                lines.push(Line::from(vec![
+                    Span::styled(" ", Style::default().bg(bg)),
+                    Span::styled(
+                        dot,
+                        Style::default()
+                            .bg(bg)
+                            .fg(if is_sel { COL_ACCENT } else { COL_MUTED }),
+                    ),
+                    Span::styled(
+                        txt,
+                        if is_sel {
+                            Style::default()
+                                .bg(bg)
+                                .fg(COL_TEXT)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().bg(bg).fg(COL_TEXT)
+                        },
+                    ),
+                    Span::styled(" ".repeat(tail), Style::default().bg(bg)),
+                ]));
             } else {
                 lines.push(Line::raw(""));
             }
@@ -1440,53 +2157,57 @@ fn render_history_modal(frame: &mut Frame, app: &mut App, area: Rect) {
     lines.push(Line::from(Span::styled(
         format!(
             " {}",
-            truncate("↑/↓ select · Enter run · Ctrl+D delete · Esc close", iw)
+            truncate("↑/↓ select · enter run · ctrl+d delete · esc close", iw)
         ),
-        Style::default().add_modifier(Modifier::DIM),
+        Style::default().fg(COL_MUTED),
     )));
-    frame.render_widget(Paragraph::new(lines), inner);
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(COL_PANEL)),
+        inner,
+    );
 }
 
 fn render_help_modal(frame: &mut Frame, app: &mut App, area: Rect) {
     let entries: &[(&str, &str)] = &[
-        ("SECTION", "Navigation & Views"),
-        ("j / k  or  ↑ / ↓", "Move selection up / down"),
-        ("Enter", "Play track / switch playlist / launch Mix"),
-        ("1 – 5", "Open Quick Mix 1–5 from Home"),
-        ("H / h", "Go to Home dashboard"),
-        ("t", "Go to Tracks results view"),
-        ("Q", "Open Track Queue manager"),
-        ("P", "Open Playlists manager"),
-        ("b", "Save / unsave selected or playing track"),
-        ("SECTION", "Track Queue"),
-        ("e / E", "Add track to queue / play next"),
-        ("K / J  or  [ / ]", "Move queued track up / down"),
-        ("d / Delete", "Remove selected track from queue"),
-        ("C", "Clear upcoming tracks from queue"),
-        ("SECTION", "Playlists"),
-        ("c / S", "Create playlist / save queue as playlist"),
-        ("a / d", "Add track to playlist / delete item"),
-        ("Tab", "Switch focus or cycle Tracks / Queue"),
-        ("SECTION", "Search & History"),
-        ("/  or  s", "Search YouTube Music or playlist URL"),
-        ("Ctrl+F", "Filter/jump within Tracks, Queue, or Playlists"),
-        ("R  or  Ctrl+R", "Searchable query history (re-run searches)"),
-        ("↑ / ↓ (in Search)", "Cycle matching past queries"),
-        ("Ctrl+U  /  Esc", "Clear search text / cancel typing"),
-        ("SECTION", "Playback & System Volume"),
-        ("Space", "Play / Pause"),
-        ("n / p", "Next / Previous track"),
-        ("← / →", "Seek -5s / +5s"),
-        ("v", "Focus interactive volume slider"),
-        ("m", "Toggle mute / unmute (system-synced)"),
-        ("+ / -", "Volume +5% / -5% (system-synced)"),
-        ("r / l", "Toggle Shuffle / Repeat"),
-        ("A / N", "Toggle Auto-Radio / Loudness Normalization"),
-        ("L", "Toggle Live Synced Lyrics view"),
-        ("Mouse", "Scroll lists · Click select/play · Click bar seek"),
-        ("SECTION", "General"),
-        ("?", "Toggle this help modal"),
-        ("q", "Quit Zither"),
+        ("SECTION", "navigation & views"),
+        ("j / k  or  ↑ / ↓", "move selection up / down"),
+        ("enter", "play track / switch playlist"),
+        ("1 – 5", "open quick mix 1–5 from home"),
+        ("H / h", "go to home dashboard"),
+        ("t", "go to tracks results view"),
+        ("Q", "open track queue manager"),
+        ("P", "open playlists manager"),
+        ("b", "save / unsave selected or playing track"),
+        ("SECTION", "track queue"),
+        ("e / E", "add track to queue / play next"),
+        ("K / J  or  [ / ]", "move queued track up / down"),
+        ("d / delete", "remove selected track from queue"),
+        ("C", "clear upcoming tracks from queue"),
+        ("SECTION", "playlists"),
+        ("c / S", "create playlist / save queue as playlist"),
+        ("a / d", "add track to playlist / delete item"),
+        ("tab", "switch focus or cycle tracks / queue"),
+        ("SECTION", "search & history"),
+        ("/", "filter current track list"),
+        ("ctrl+f", "search youtube music or playlist url"),
+        ("R  or  ctrl+r", "searchable query history"),
+        ("↑ / ↓ (in search)", "cycle matching past queries"),
+        ("ctrl+u  /  esc", "clear search text / cancel typing"),
+        ("SECTION", "playback & system volume"),
+        ("space", "play / pause"),
+        ("n / p", "next / previous track"),
+        ("← / →", "seek -5s / +5s"),
+        ("v", "focus interactive volume slider"),
+        ("m", "toggle mute / unmute (system-synced)"),
+        ("+ / -", "volume +5% / -5% (system-synced)"),
+        ("0", "replay current track from 00:00"),
+        ("s / r", "toggle shuffle / cycle repeat (off → one → all)"),
+        ("A / N", "toggle auto-radio / loudness normalization"),
+        ("L", "toggle live synced lyrics view"),
+        ("mouse", "scroll lists · click select/play · click bar seek"),
+        ("SECTION", "general"),
+        ("?", "toggle this help modal"),
+        ("q", "quit zither"),
     ];
 
     let mw = area.width.saturating_sub(6).clamp(44, 66);
@@ -1496,7 +2217,7 @@ fn render_help_modal(frame: &mut Frame, app: &mut App, area: Rect) {
     }
     let modal = centered_rect(mw, mh, area);
     frame.render_widget(Clear, modal);
-    let block = box_block("Help — Keyboard Shortcuts".to_string(), true);
+    let block = box_block("help — keyboard shortcuts".to_string(), true);
     let inner = block.inner(modal);
     frame.render_widget(block, modal);
 
@@ -1513,26 +2234,31 @@ fn render_help_modal(frame: &mut Frame, app: &mut App, area: Rect) {
         if *key == "SECTION" {
             lines.push(Line::from(Span::styled(
                 format!(" {}", truncate(&format!("── {desc}"), iw)),
-                Style::default().add_modifier(Modifier::BOLD | Modifier::DIM),
+                Style::default()
+                    .fg(COL_ACCENT)
+                    .add_modifier(Modifier::BOLD),
             )));
         } else {
             lines.push(Line::from(vec![
                 Span::styled(
                     format!(" {}  ", pad_right(key, key_w)),
-                    Style::default().add_modifier(Modifier::BOLD),
+                    Style::default().fg(COL_TEXT).add_modifier(Modifier::BOLD),
                 ),
-                Span::raw(truncate(desc, desc_w)),
+                Span::styled(truncate(desc, desc_w), Style::default().fg(COL_MUTED)),
             ]));
         }
     }
     let footer = if max_scroll > 0 {
-        "j/k scroll · ?, Esc, or Enter to close"
+        "j/k scroll · ?, esc, or enter to close"
     } else {
-        "Press ?, Esc, or Enter to close"
+        "press ?, esc, or enter to close"
     };
     lines.push(Line::from(Span::styled(
         format!(" {}", truncate(footer, iw)),
-        Style::default().add_modifier(Modifier::DIM),
+        Style::default().fg(COL_MUTED),
     )));
-    frame.render_widget(Paragraph::new(lines), inner);
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(COL_PANEL)),
+        inner,
+    );
 }

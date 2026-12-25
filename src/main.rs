@@ -91,6 +91,7 @@ async fn run_tui(
     let (eff_tx, mut eff_rx) = mpsc::unbounded_channel::<Effect>();
     let (bg_tx, mut bg_rx) = mpsc::unbounded_channel::<BgEvent>();
     let (mpris_tx, mut mpris_rx) = mpsc::unbounded_channel::<MprisCommand>();
+    let poll_notify = Arc::new(tokio::sync::Notify::new());
 
     let player = Arc::new(MpvController::new(cache.clone(), None, None));
     let mut app = App::new(store.clone(), eff_tx.clone());
@@ -126,7 +127,10 @@ async fn run_tui(
     let fx_player = player.clone();
     let fx_ytm = ytm.clone();
     let fx_bg_tx = bg_tx.clone();
+    let fx_poll_notify = poll_notify.clone();
     let fx_handle = tokio::spawn(async move {
+        let mut active_play_task: Option<tokio::task::JoinHandle<()>> = None;
+        let mut active_prefetch_task: Option<tokio::task::JoinHandle<()>> = None;
         while let Some(eff) = eff_rx.recv().await {
             match eff {
                 Effect::Search(query) => {
@@ -165,39 +169,78 @@ async fn run_tui(
                         let _ = tx.send(BgEvent::CollectionLoaded { name, result: res });
                     });
                 }
-                Effect::PlayTrack { gen, track } => {
+                eff @ (Effect::PlayTrack { .. } | Effect::RetryTrack { .. }) => {
+                    let (gen, track, fresh) = match eff {
+                        Effect::PlayTrack { gen, track } => (gen, track, false),
+                        Effect::RetryTrack { gen, track } => (gen, track, true),
+                        _ => unreachable!(),
+                    };
+                    // Top priority: immediately abort & kill any previous play/prefetch yt-dlp
+                    if let Some(prev) = active_play_task.take() {
+                        prev.abort();
+                    }
+                    if let Some(prev) = active_prefetch_task.take() {
+                        prev.abort();
+                    }
                     let p = fx_player.clone();
                     let tx = fx_bg_tx.clone();
+                    let notify = fx_poll_notify.clone();
                     p.set_active_gen(gen);
-                    tokio::task::spawn_blocking(move || match p.play_track_for_gen(gen, &track, false) {
-                        Ok(true) => {
-                            let _ = tx.send(BgEvent::PlayStarted { gen });
+                    if fresh {
+                        p.invalidate_stream_cache(&track.id);
+                    }
+                    active_play_task = Some(tokio::spawn(async move {
+                        let info = match p.resolve_stream_info_async(&track).await {
+                            Ok(info) => info,
+                            Err(error) => {
+                                if p.is_active_gen(gen) {
+                                    let _ = tx.send(BgEvent::PlayError { gen, error });
+                                }
+                                return;
+                            }
+                        };
+                        if !p.is_active_gen(gen) {
+                            return;
                         }
-                        Ok(false) => {}
-                        Err(error) => {
-                            let _ = tx.send(BgEvent::PlayError { gen, error });
+                        let p2 = p.clone();
+                        let res = tokio::task::spawn_blocking(move || {
+                            p2.load_stream_for_gen(gen, &track, info)
+                        })
+                        .await;
+                        match res {
+                            Ok(Ok(true)) => {
+                                let _ = tx.send(BgEvent::PlayStarted { gen });
+                                notify.notify_one();
+                            }
+                            Ok(Ok(false)) => {}
+                            Ok(Err(error)) => {
+                                if p.is_active_gen(gen) {
+                                    let _ = tx.send(BgEvent::PlayError { gen, error });
+                                }
+                            }
+                            Err(e) => {
+                                if p.is_active_gen(gen) {
+                                    let _ = tx.send(BgEvent::PlayError {
+                                        gen,
+                                        error: e.to_string(),
+                                    });
+                                }
+                            }
                         }
-                    });
-                }
-                Effect::RetryTrack { gen, track } => {
-                    let p = fx_player.clone();
-                    let tx = fx_bg_tx.clone();
-                    p.set_active_gen(gen);
-                    tokio::task::spawn_blocking(move || match p.play_track_for_gen(gen, &track, true) {
-                        Ok(true) => {
-                            let _ = tx.send(BgEvent::PlayStarted { gen });
-                        }
-                        Ok(false) => {}
-                        Err(error) => {
-                            let _ = tx.send(BgEvent::PlayError { gen, error });
-                        }
-                    });
+                    }));
                 }
                 Effect::PrefetchTrack(track) => {
+                    // Never compete with an active track load
+                    if active_play_task.as_ref().is_some_and(|h| !h.is_finished()) {
+                        continue;
+                    }
+                    if let Some(prev) = active_prefetch_task.take() {
+                        prev.abort();
+                    }
                     let p = fx_player.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let _ = p.resolve_stream_info(&track);
-                    });
+                    active_prefetch_task = Some(tokio::spawn(async move {
+                        let _ = p.resolve_stream_info_async(&track).await;
+                    }));
                 }
                 Effect::FetchRadio { seed_id, auto_play } => {
                     let ytm_c = fx_ytm.clone();
@@ -234,11 +277,54 @@ async fn run_tui(
                 }
                 Effect::TogglePause => {
                     let p = fx_player.clone();
-                    tokio::task::spawn_blocking(move || p.toggle_pause());
+                    let notify = fx_poll_notify.clone();
+                    tokio::task::spawn_blocking(move || {
+                        p.toggle_pause();
+                        notify.notify_one();
+                    });
+                }
+                Effect::Stop => {
+                    if let Some(prev) = active_play_task.take() {
+                        prev.abort();
+                    }
+                    if let Some(prev) = active_prefetch_task.take() {
+                        prev.abort();
+                    }
+                    let p = fx_player.clone();
+                    let notify = fx_poll_notify.clone();
+                    tokio::task::spawn_blocking(move || {
+                        p.stop_playback();
+                        notify.notify_one();
+                    });
                 }
                 Effect::Seek(secs) => {
                     let p = fx_player.clone();
                     tokio::task::spawn_blocking(move || p.seek(secs));
+                }
+                Effect::Replay => {
+                    let p = fx_player.clone();
+                    tokio::task::spawn_blocking(move || p.seek_start());
+                }
+                Effect::SetQuality(q) => {
+                    fx_player.set_quality(q);
+                }
+                Effect::ListDevices => {
+                    let p = fx_player.clone();
+                    let tx = fx_bg_tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let devices = p.list_audio_devices();
+                        let _ = tx.send(BgEvent::DevicesListed(devices));
+                    });
+                }
+                Effect::SelectDevice(name) => {
+                    let p = fx_player.clone();
+                    let tx = fx_bg_tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let ok = p.set_audio_device(&name);
+                        let devices = p.list_audio_devices();
+                        let _ = tx.send(BgEvent::DevicesListed(devices));
+                        let _ = ok;
+                    });
                 }
                 Effect::SetVolume(val) => {
                     let p = fx_player.clone();
@@ -293,18 +379,30 @@ async fn run_tui(
         }
     });
 
-    // Periodic mpv/system volume polling (120ms)
+    // Adaptive mpv/system volume polling (250ms playing, 1s idle/paused)
     let poll_player = player.clone();
     let poll_bg_tx = bg_tx.clone();
+    let poll_waiter = poll_notify.clone();
     let poll_handle = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(120));
         loop {
-            interval.tick().await;
             let p = poll_player.clone();
-            if let Ok(st) = tokio::task::spawn_blocking(move || p.get_state()).await {
-                if poll_bg_tx.send(BgEvent::PlaybackTick(st)).is_err() {
-                    break;
+            let delay = match tokio::task::spawn_blocking(move || p.get_state()).await {
+                Ok(st) => {
+                    let d = if !st.idle && !st.paused {
+                        Duration::from_millis(250)
+                    } else {
+                        Duration::from_millis(1000)
+                    };
+                    if poll_bg_tx.send(BgEvent::PlaybackTick(st)).is_err() {
+                        break;
+                    }
+                    d
                 }
+                Err(_) => Duration::from_millis(1000),
+            };
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = poll_waiter.notified() => {}
             }
         }
     });

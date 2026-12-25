@@ -216,8 +216,9 @@ pub async fn search_tracks(
         return Ok(Vec::new());
     }
 
-    if let Some(client) = ytmusic {
-        if target.starts_with("http://") || target.starts_with("https://") {
+    let is_url = target.starts_with("http://") || target.starts_with("https://");
+    if is_url {
+        if let Some(client) = ytmusic {
             if let Ok(url) = Url::parse(target) {
                 if let Some((_, pl_id)) = url.query_pairs().find(|(k, _)| k == "list") {
                     if let Ok(items) = client.get_playlist_tracks(&pl_id, limit.max(100)).await {
@@ -227,28 +228,25 @@ pub async fn search_tracks(
                     }
                 }
             }
-        } else {
-            if let Ok(res) = client.search_songs(target, limit).await {
-                if !res.is_empty() {
-                    return Ok(res);
-                }
-            }
         }
+        let query_owned = target.to_string();
+        return tokio::task::spawn_blocking(move || search_via_ytdlp(&query_owned, limit))
+            .await
+            .map_err(|e| format!("Search worker failed: {e}"))?;
     }
 
-    let query_owned = target.to_string();
-    tokio::task::spawn_blocking(move || search_via_ytdlp(&query_owned, limit))
-        .await
-        .map_err(|e| format!("Search worker failed: {e}"))?
+    // Strictly YouTube Music songs — never fall back to generic YouTube ytsearch:
+    let Some(client) = ytmusic else {
+        return Err("YouTube Music client unavailable".to_string());
+    };
+    client.search_songs(target, limit).await
 }
 
-fn search_via_ytdlp(target: &str, limit: usize) -> Result<Vec<Track>, String> {
-    let is_url = target.starts_with("http://") || target.starts_with("https://");
-    let ytdlp_target = if is_url {
-        target.to_string()
-    } else {
-        format!("ytsearch{limit}:{target} official audio")
-    };
+fn search_via_ytdlp(target: &str, _limit: usize) -> Result<Vec<Track>, String> {
+    if !target.starts_with("http://") && !target.starts_with("https://") {
+        return Err("Generic YouTube search is disabled; use YouTube Music API".to_string());
+    }
+    let ytdlp_target = target.to_string();
 
     let out = Command::new("yt-dlp")
         .args([
