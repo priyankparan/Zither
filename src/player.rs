@@ -3,7 +3,7 @@ use crate::model::{AudioQuality, Track};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -11,69 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-const IOS_USER_AGENT: &str = "com.google.ios.youtube/20.10.4";
-
-pub fn parse_innertube_player_audio(val: &Value, quality: AudioQuality) -> Result<StreamInfo, String> {
-    if let Some(status) = val.pointer("/playabilityStatus/status").and_then(Value::as_str) {
-        if status != "OK" {
-            let reason = val
-                .pointer("/playabilityStatus/reason")
-                .and_then(Value::as_str)
-                .unwrap_or(status);
-            return Err(format!("InnerTube status {status}: {reason}"));
-        }
-    }
-
-    let formats = val
-        .pointer("/streamingData/adaptiveFormats")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "InnerTube response missing adaptiveFormats".to_string())?;
-
-    let mut audio: Vec<(u64, &str)> = formats
-        .iter()
-        .filter_map(|f| {
-            let mime = f.get("mimeType").and_then(Value::as_str)?;
-            if !mime.starts_with("audio/") {
-                return None;
-            }
-            let url = f
-                .get("url")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())?;
-            let bitrate = f.get("bitrate").and_then(Value::as_u64).unwrap_or(0);
-            Some((bitrate, url))
-        })
-        .collect();
-
-    if audio.is_empty() {
-        return Err("InnerTube response contained no playable audio URLs".to_string());
-    }
-
-    audio.sort_by_key(|(br, _)| *br);
-
-    let chosen = match quality {
-        AudioQuality::Kbps96 => audio
-            .iter()
-            .rev()
-            .find(|(br, _)| *br <= 96_000)
-            .copied()
-            .unwrap_or(audio[0]),
-        AudioQuality::Kbps160 => audio
-            .iter()
-            .rev()
-            .find(|(br, _)| *br <= 165_000)
-            .copied()
-            .unwrap_or(audio[0]),
-        AudioQuality::Best => *audio.last().unwrap(),
-    };
-
-    Ok(StreamInfo {
-        url: chosen.1.to_string(),
-        user_agent: Some(IOS_USER_AGENT.to_string()),
-        headers: Vec::new(),
-    })
-}
+const MAX_IPC_LINE_BYTES: u64 = 1024 * 1024;
+const IPC_COMMAND_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VolumeBackend {
@@ -328,6 +267,40 @@ pub fn parse_ytdlp_stream_json(stdout: &str) -> Result<StreamInfo, String> {
     })
 }
 
+struct PartCleanupGuard {
+    paths: Vec<PathBuf>,
+    disarmed: bool,
+}
+
+impl PartCleanupGuard {
+    fn new(paths: Vec<PathBuf>) -> Self {
+        Self {
+            paths,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for PartCleanupGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            for path in &self.paths {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
+impl Drop for MpvController {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 impl MpvController {
     pub fn new(
         cache: CacheManager,
@@ -403,6 +376,7 @@ impl MpvController {
                     return Ok(());
                 }
             }
+            g.ipc = None;
         }
         self.sync_from_system(true);
         if self.socket_path.exists() {
@@ -455,7 +429,7 @@ impl MpvController {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        Ok(())
+        Err("mpv IPC socket timed out".to_string())
     }
 
     pub fn stop(&self) {
@@ -501,13 +475,24 @@ impl MpvController {
     }
 
     fn command_once(&self, reader: &mut BufReader<UnixStream>, payload: &[u8], req_id: u64) -> Result<Option<Value>, ()> {
+        let deadline = Instant::now() + IPC_COMMAND_TIMEOUT;
+        reader.get_mut().set_write_timeout(Some(IPC_COMMAND_TIMEOUT)).map_err(|_| ())?;
         reader.get_mut().write_all(payload).map_err(|_| ())?;
         reader.get_mut().flush().map_err(|_| ())?;
         let mut line = String::new();
         for _ in 0..32 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(());
+            }
+            let _ = reader.get_mut().set_read_timeout(Some(remaining));
             line.clear();
-            let n = reader.read_line(&mut line).map_err(|_| ())?;
-            if n == 0 {
+            let n = reader
+                .by_ref()
+                .take(MAX_IPC_LINE_BYTES + 1)
+                .read_line(&mut line)
+                .map_err(|_| ())?;
+            if n == 0 || line.len() as u64 > MAX_IPC_LINE_BYTES {
                 return Err(());
             }
             if let Ok(msg) = serde_json::from_str::<Value>(&line) {
@@ -521,7 +506,7 @@ impl MpvController {
                 }
             }
         }
-        Ok(None)
+        Err(())
     }
 
     fn command(&self, args: &[Value]) -> Option<Value> {
@@ -533,9 +518,7 @@ impl MpvController {
             if g.ipc.is_none() {
                 g.ipc = self.connect_ipc();
             }
-            let Some(reader) = g.ipc.as_mut() else {
-                return None;
-            };
+            let reader = g.ipc.as_mut()?;
             match self.command_once(reader, payload.as_bytes(), req_id) {
                 Ok(res) => return res,
                 Err(()) => {
@@ -637,10 +620,15 @@ impl MpvController {
 
         let safe_id = Self::safe_track_id(&track.id);
         let tmp = std::env::temp_dir();
+        let mut part_paths = Vec::with_capacity(4);
         for ext in ["webm", "m4a", "opus", "ogg", "webm.part", "m4a.part", "opus.part", "ogg.part"] {
-            self.cache
-                .register_temp_path(tmp.join(format!("zither-track-{safe_id}.{ext}")));
+            let path = tmp.join(format!("zither-track-{safe_id}.{ext}"));
+            if ext.ends_with(".part") {
+                part_paths.push(path.clone());
+            }
+            self.cache.register_temp_path(path);
         }
+        let mut part_guard = PartCleanupGuard::new(part_paths);
 
         let fmt = self.visionos_format();
         let output_tpl = tmp
@@ -686,6 +674,8 @@ impl MpvController {
         let local_path = self
             .find_cached_audio_file(&track.id)
             .ok_or_else(|| "yt-dlp finished but downloaded audio file was not found".to_string())?;
+        part_guard.disarm();
+        self.cache.prune_audio_cache(Some(&local_path));
         let local_info = StreamInfo {
             url: local_path.to_string_lossy().into_owned(),
             user_agent: None,
@@ -701,9 +691,16 @@ impl MpvController {
     fn cached_stream_info(&self, track_id: &str) -> Option<StreamInfo> {
         let cached = self.cache.get_stream_url(track_id)?;
         if let Ok(info) = serde_json::from_str::<StreamInfo>(&cached) {
+            if !info.url.starts_with("http://")
+                && !info.url.starts_with("https://")
+                && !Self::is_cached_audio_file(&PathBuf::from(&info.url))
+            {
+                self.cache.invalidate_stream_url(track_id);
+                return None;
+            }
             return Some(info);
         }
-        if cached.starts_with("http") {
+        if cached.starts_with("http://") || cached.starts_with("https://") {
             return Some(StreamInfo {
                 url: cached,
                 user_agent: None,
@@ -916,6 +913,15 @@ impl MpvController {
         self.command(&[json!("seek"), json!(seconds), json!("relative")]);
     }
 
+    pub fn seek_absolute(&self, position_s: f64) {
+        let pos = if position_s.is_finite() {
+            position_s.max(0.0)
+        } else {
+            0.0
+        };
+        self.command(&[json!("seek"), json!(pos), json!("absolute")]);
+    }
+
     pub fn seek_start(&self) {
         self.command(&[json!("seek"), json!(0), json!("absolute")]);
         self.command(&[json!("set_property"), json!("pause"), json!(false)]);
@@ -1112,32 +1118,5 @@ mod tests {
     fn rejects_ytdlp_json_without_url() {
         let err = parse_ytdlp_stream_json(r#"{"title":"No URL"}"#).unwrap_err();
         assert!(err.contains("no playable stream URL"));
-    }
-
-    #[test]
-    fn parses_innertube_ios_audio_respecting_quality() {
-        let sample = json!({
-            "playabilityStatus": { "status": "OK" },
-            "streamingData": {
-                "adaptiveFormats": [
-                    { "mimeType": "video/mp4; codecs=\"avc1\"", "bitrate": 500000, "url": "https://example.com/v" },
-                    { "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 64000, "url": "https://example.com/a64" },
-                    { "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 160000, "url": "https://example.com/a160" },
-                    { "mimeType": "audio/mp4; codecs=\"mp4a\"", "bitrate": 256000, "url": "https://example.com/a256" }
-                ]
-            }
-        });
-        assert_eq!(
-            parse_innertube_player_audio(&sample, AudioQuality::Kbps96).unwrap().url,
-            "https://example.com/a64"
-        );
-        assert_eq!(
-            parse_innertube_player_audio(&sample, AudioQuality::Kbps160).unwrap().url,
-            "https://example.com/a160"
-        );
-        let best = parse_innertube_player_audio(&sample, AudioQuality::Best).unwrap();
-        assert_eq!(best.url, "https://example.com/a256");
-        assert_eq!(best.user_agent.as_deref(), Some(IOS_USER_AGENT));
-        assert!(best.headers.is_empty());
     }
 }

@@ -7,6 +7,8 @@ use rand::Rng;
 use ratatui::layout::Rect;
 use tokio::sync::mpsc;
 
+pub const MAX_QUEUE_LEN: usize = 500;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
     Home,
@@ -41,11 +43,22 @@ pub enum PlaylistFocus {
     Tracks,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PromptMode {
     CreatePlaylist,
     SaveQueue,
     AddNewPlaylist,
+    RenamePlaylist(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SleepTimerMode {
+    #[default]
+    Off,
+    Min15,
+    Min30,
+    Min60,
+    EndOfTrack,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,7 +81,10 @@ pub struct HomeRow {
 /// Side-effect commands emitted synchronously by `App` and executed asynchronously by the runtime loop.
 #[derive(Debug, Clone)]
 pub enum Effect {
-    Search(String),
+    Search {
+        gen: u64,
+        query: String,
+    },
     BrowseCollection {
         name: String,
         browse_id: String,
@@ -91,6 +107,7 @@ pub enum Effect {
     TogglePause,
     Stop,
     Seek(i64),
+    SeekAbsolute(f64),
     Replay,
     SetQuality(crate::model::AudioQuality),
     ListDevices,
@@ -105,6 +122,7 @@ pub enum Effect {
 #[derive(Debug, Clone)]
 pub enum BgEvent {
     SearchFinished {
+        gen: u64,
         query: String,
         result: Result<Vec<Track>, String>,
         artists: Vec<CollectionItem>,
@@ -132,6 +150,10 @@ pub enum BgEvent {
     MprisPrevious,
     MprisStop,
     MprisSeek(i64),
+    MprisSetPosition(f64),
+    MprisSetLoopStatus(String),
+    MprisSetShuffle(bool),
+    MprisSetVolume(f64),
     RadioLoaded {
         seed_id: String,
         auto_play: bool,
@@ -187,9 +209,23 @@ pub struct App {
     pub lyrics_data: Option<LyricsData>,
     pub lyrics_loading: bool,
     pub lyrics_error: Option<String>,
+    pub lyrics_scroll: usize,
+    pub lyrics_sel_idx: Option<usize>,
+    pub lyrics_line_bounds: Vec<(Rect, usize)>,
+
+    pub home_nav_idx: usize,
+    pub search_gen: u64,
+    pub search_tab_bounds: Vec<(Rect, SearchTab)>,
+    pub table_rows_bounds: Option<Rect>,
+    pub visible_row_indices: Vec<usize>,
+    pub table_scroll: usize,
+    pub sleep_timer_mode: SleepTimerMode,
+    pub sleep_deadline: Option<std::time::Instant>,
+    pending_resume_pos: Option<f64>,
 
     pub active_playlist_name: Option<String>,
     pub playlist_idx: usize,
+    pub playlist_list_scroll: usize,
     pub playlist_track_idx: usize,
     pub playlist_focus: PlaylistFocus,
     pub prompt_mode: Option<PromptMode>,
@@ -292,8 +328,21 @@ impl App {
             lyrics_data: None,
             lyrics_loading: false,
             lyrics_error: None,
+            lyrics_scroll: 0,
+            lyrics_sel_idx: None,
+            lyrics_line_bounds: Vec::new(),
+            home_nav_idx: 0,
+            search_gen: 0,
+            search_tab_bounds: Vec::new(),
+            table_rows_bounds: None,
+            visible_row_indices: Vec::new(),
+            table_scroll: 0,
+            sleep_timer_mode: SleepTimerMode::Off,
+            sleep_deadline: None,
+            pending_resume_pos: None,
             active_playlist_name: None,
             playlist_idx: 0,
+            playlist_list_scroll: 0,
             playlist_track_idx: 0,
             playlist_focus: PlaylistFocus::List,
             prompt_mode: None,
@@ -347,6 +396,265 @@ impl App {
             tick: 0,
             effect_tx,
         }
+    }
+
+    pub fn set_view(&mut self, view: View) {
+        if self.view != view {
+            self.view = view;
+            self.list_filter.clear();
+            self.filter_mode = false;
+            self.table_rows_bounds = None;
+            self.visible_row_indices.clear();
+            self.table_scroll = 0;
+        }
+    }
+
+    pub fn home_nav_targets() -> &'static [&'static str] {
+        &["home", "search", "liked", "history", "playlists", "devices"]
+    }
+
+    pub fn open_sidebar_target(&mut self, target: &str) {
+        match target {
+            "home" => {
+                self.set_view(View::Home);
+                self.active_playlist_name = None;
+                self.list_filter.clear();
+                self.filter_mode = false;
+            }
+            "search" => {
+                self.input_mode = true;
+                self.search_hist_idx = -1;
+                self.search_draft = self.query.clone();
+            }
+            "liked" => {
+                self.active_playlist_name = Some("liked songs".to_string());
+                self.tracks = self.store.saved();
+                self.search_tab = SearchTab::Songs;
+                self.list_filter.clear();
+                self.filter_mode = false;
+                self.set_view(View::Tracks);
+                self.selected = 0;
+                self.scroll = 0;
+            }
+            "history" => {
+                self.active_playlist_name = Some("history".to_string());
+                self.tracks = self.store.history();
+                self.search_tab = SearchTab::Songs;
+                self.list_filter.clear();
+                self.filter_mode = false;
+                self.set_view(View::Tracks);
+                self.selected = 0;
+                self.scroll = 0;
+            }
+            "playlists" => {
+                self.set_view(View::Playlists);
+                self.playlist_focus = PlaylistFocus::List;
+            }
+            "devices" => {
+                self.open_devices_modal();
+            }
+            s if s.starts_with("playlist:") => {
+                let name = s.trim_start_matches("playlist:");
+                if let Some(pl) = self.store.playlists().iter().find(|p| p.name == name).cloned() {
+                    self.active_playlist_name = Some(pl.name);
+                    self.tracks = pl.tracks;
+                    self.search_tab = SearchTab::Songs;
+                    self.list_filter.clear();
+                    self.filter_mode = false;
+                    self.set_view(View::Tracks);
+                    self.selected = 0;
+                    self.scroll = 0;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn save_session(&self) {
+        self.store.save_session(&crate::store::SessionState {
+            queue: self.queue.clone(),
+            current_index: self.current_index,
+            position: self.state.position.max(0.0),
+        });
+    }
+
+    pub fn restore_session(&mut self) {
+        let session = self.store.load_session();
+        if session.queue.is_empty() {
+            return;
+        }
+        self.queue = session.queue;
+        if let Some(idx) = session.current_index {
+            if idx < self.queue.len() {
+                let track = self.queue[idx].clone();
+                self.current_index = Some(idx);
+                self.queue_idx = idx;
+                self.current_track = Some(track.clone());
+                self.state.position = session.position.max(0.0);
+                self.state.duration = track.duration.unwrap_or(0) as f64;
+                self.state.paused = true;
+                self.state.idle = true;
+                self.pending_resume_pos = (session.position > 1.0).then_some(session.position);
+                self.status_msg = format!("Resumed (paused): {} — Space to play", track.title);
+            }
+        }
+    }
+
+    pub fn cycle_sleep_timer(&mut self) {
+        use std::time::{Duration, Instant};
+        match self.sleep_timer_mode {
+            SleepTimerMode::Off => {
+                self.sleep_timer_mode = SleepTimerMode::Min15;
+                self.sleep_deadline = Some(Instant::now() + Duration::from_secs(15 * 60));
+                self.status_msg = "Sleep timer: 15m".to_string();
+            }
+            SleepTimerMode::Min15 => {
+                self.sleep_timer_mode = SleepTimerMode::Min30;
+                self.sleep_deadline = Some(Instant::now() + Duration::from_secs(30 * 60));
+                self.status_msg = "Sleep timer: 30m".to_string();
+            }
+            SleepTimerMode::Min30 => {
+                self.sleep_timer_mode = SleepTimerMode::Min60;
+                self.sleep_deadline = Some(Instant::now() + Duration::from_secs(60 * 60));
+                self.status_msg = "Sleep timer: 60m".to_string();
+            }
+            SleepTimerMode::Min60 => {
+                self.sleep_timer_mode = SleepTimerMode::EndOfTrack;
+                self.sleep_deadline = None;
+                self.status_msg = "Sleep timer: end of track".to_string();
+            }
+            SleepTimerMode::EndOfTrack => {
+                self.sleep_timer_mode = SleepTimerMode::Off;
+                self.sleep_deadline = None;
+                self.status_msg = "Sleep timer: off".to_string();
+            }
+        }
+    }
+
+    pub fn sleep_timer_label(&self) -> Option<String> {
+        match self.sleep_timer_mode {
+            SleepTimerMode::Off => None,
+            SleepTimerMode::EndOfTrack => Some("z eot".to_string()),
+            SleepTimerMode::Min15 | SleepTimerMode::Min30 | SleepTimerMode::Min60 => {
+                let deadline = self.sleep_deadline?;
+                let rem = deadline.saturating_duration_since(std::time::Instant::now()).as_secs();
+                let mins = rem / 60;
+                let secs = rem % 60;
+                Some(format!("z {mins}:{secs:02}"))
+            }
+        }
+    }
+
+    pub fn check_sleep_timer(&mut self) {
+        if let Some(deadline) = self.sleep_deadline {
+            if std::time::Instant::now() >= deadline {
+                self.sleep_timer_mode = SleepTimerMode::Off;
+                self.sleep_deadline = None;
+                if !self.state.paused && !self.state.idle {
+                    self.state.paused = true;
+                    self.emit(Effect::TogglePause);
+                }
+                self.status_msg = "Sleep timer paused playback".to_string();
+            }
+        }
+    }
+
+    fn effective_duration(&self) -> f64 {
+        if self.state.duration > 0.0 {
+            self.state.duration
+        } else {
+            self.current_track
+                .as_ref()
+                .and_then(|t| t.duration)
+                .unwrap_or(0) as f64
+        }
+    }
+
+    pub fn seek_relative(&mut self, delta: i64) {
+        if self.current_track.is_some() {
+            let max_dur = self.effective_duration();
+            let next = if max_dur > 0.0 {
+                (self.state.position + delta as f64).clamp(0.0, max_dur)
+            } else {
+                (self.state.position + delta as f64).max(0.0)
+            };
+            self.state.position = next;
+        }
+        self.emit(Effect::Seek(delta));
+    }
+
+    pub fn seek_absolute(&mut self, pos_s: f64) {
+        let max_dur = self.effective_duration();
+        let target = if max_dur > 0.0 {
+            pos_s.clamp(0.0, max_dur)
+        } else {
+            pos_s.max(0.0)
+        };
+        self.state.position = target;
+        self.emit(Effect::SeekAbsolute(target));
+    }
+
+    pub fn move_playlist_track(&mut self, delta: isize) {
+        let Some(pl) = self.current_playlist() else {
+            return;
+        };
+        if pl.tracks.len() < 2 {
+            return;
+        }
+        let from = self.playlist_track_idx.min(pl.tracks.len() - 1);
+        let to_signed = from as isize + delta;
+        if to_signed < 0 || to_signed >= pl.tracks.len() as isize {
+            return;
+        }
+        let to = to_signed as usize;
+        match self.store.reorder_playlist_track(&pl.name, from, to) {
+            Ok(updated) => {
+                if self.active_playlist_name.as_deref() == Some(&pl.name) {
+                    self.tracks = updated.clone();
+                }
+                self.playlist_track_idx = to;
+                self.status_msg = format!("Moved '{}' to #{}", updated[to].title, to + 1);
+            }
+            Err(e) => {
+                self.status_msg = format!("Reorder failed: {e}");
+            }
+        }
+    }
+
+    fn navigate_visible_row(&self, current: usize, delta: isize, fallback_len: usize) -> usize {
+        if !self.visible_row_indices.is_empty() {
+            let len = self.visible_row_indices.len();
+            if let Some(pos) = self.visible_row_indices.iter().position(|&idx| idx == current) {
+                let next_pos = if delta >= 0 {
+                    (pos + delta as usize).min(len - 1)
+                } else {
+                    pos.saturating_sub((-delta) as usize)
+                };
+                return self.visible_row_indices[next_pos];
+            }
+            return self.visible_row_indices[0];
+        }
+        if fallback_len == 0 {
+            return 0;
+        }
+        if delta >= 0 {
+            (current + delta as usize).min(fallback_len - 1)
+        } else {
+            current.saturating_sub((-delta) as usize)
+        }
+    }
+
+    pub fn toggle_play_pause(&mut self) {
+        if self.current_track.is_some() && self.state.idle && !self.play_loading {
+            if let Some(idx) = self.current_index {
+                self.play_index(idx);
+                return;
+            } else if let Some(track) = self.current_track.clone() {
+                self.play_track(track, None);
+                return;
+            }
+        }
+        self.emit(Effect::TogglePause);
     }
 
     fn emit(&self, eff: Effect) {
@@ -464,53 +772,23 @@ impl App {
         }
     }
 
-    fn move_home_selection(&mut self, delta: isize) {
-        let rows = self.home_rows();
-        let mut seen = std::collections::HashSet::new();
-        let mut track_indices: Vec<usize> = Vec::new();
-        for section in ["suggestions", "history", "saved"] {
-            for (i, r) in rows.iter().enumerate() {
-                if r.kind == HomeRowKind::Track && r.section == section {
-                    if let Some(t) = r.track.as_ref() {
-                        if seen.insert(t.id.clone()) {
-                            track_indices.push(i);
-                        }
-                    }
-                }
-            }
-        }
-        if track_indices.is_empty() {
-            return;
-        }
-        let len = track_indices.len() as isize;
-        let cur_pos = track_indices
-            .iter()
-            .position(|&i| i == self.selected)
-            .map(|p| p as isize);
-        let next_pos = match cur_pos {
-            Some(p) => (p + delta).rem_euclid(len),
-            None => {
-                if delta >= 0 { 0 } else { len - 1 }
-            }
-        };
-        self.selected = track_indices[next_pos as usize];
-    }
-
     pub fn start_search(&mut self, query: &str) {
         let q = query.trim().to_string();
         self.input_mode = false;
         self.search_hist_idx = -1;
-        if q.is_empty() || self.searching {
+        if q.is_empty() {
             return;
         }
         if self.offline_mode {
             self.status_msg = "Offline mode — search unavailable".to_string();
             return;
         }
+        self.search_gen = self.search_gen.wrapping_add(1);
+        let gen = self.search_gen;
         self.store.record_search(&q, 50);
         self.searching = true;
         self.status_msg = format!("Searching: {q}");
-        self.emit(Effect::Search(q));
+        self.emit(Effect::Search { gen, query: q });
     }
 
     pub fn play_track(&mut self, track: Track, index: Option<usize>) {
@@ -527,12 +805,14 @@ impl App {
         self.play_grace_ticks = 0;
         self.was_playing = false;
         self.retried_current = false;
+        self.consecutive_errors = 0;
         self.loading_ticks = 0;
         self.state.idle = true;
         self.state.position = 0.0;
         self.state.duration = 0.0;
         self.status_msg = format!("Loading: {}", track.title);
         self.store.record_play(track.clone(), 25);
+        self.save_session();
         self.emit(Effect::PlayTrack {
             gen,
             track: track.clone(),
@@ -579,6 +859,8 @@ impl App {
         self.lyrics_data = None;
         self.lyrics_error = None;
         self.lyrics_loading = true;
+        self.lyrics_scroll = 0;
+        self.lyrics_sel_idx = None;
         self.emit(Effect::FetchLyrics(track.clone()));
     }
 
@@ -721,6 +1003,34 @@ impl App {
         }
     }
 
+    /// Caps `self.queue` at `MAX_QUEUE_LEN`, preferring to drop oldest played items before `current_index`.
+    /// Returns the number of items removed from the front of the queue.
+    pub fn trim_queue(&mut self) -> usize {
+        if self.queue.len() <= MAX_QUEUE_LEN {
+            return 0;
+        }
+        let overflow = self.queue.len() - MAX_QUEUE_LEN;
+        let drop_front = match self.current_index {
+            Some(cur) => overflow.min(cur),
+            None => overflow,
+        };
+        if drop_front > 0 {
+            self.queue.drain(0..drop_front);
+            self.current_index = self.current_index.map(|c| c.saturating_sub(drop_front));
+            self.queue_idx = self.queue_idx.saturating_sub(drop_front);
+            self.queue_scroll = self.queue_scroll.saturating_sub(drop_front);
+            self.pending_next_idx = self.pending_next_idx.and_then(|p| p.checked_sub(drop_front));
+        }
+        if self.queue.len() > MAX_QUEUE_LEN {
+            self.queue.truncate(MAX_QUEUE_LEN);
+            let max_idx = self.queue.len().saturating_sub(1);
+            self.queue_idx = self.queue_idx.min(max_idx);
+            self.current_index = self.current_index.map(|c| c.min(max_idx));
+            self.pending_next_idx = self.pending_next_idx.filter(|&p| p < self.queue.len());
+        }
+        drop_front
+    }
+
     pub fn play_from_home(&mut self, track: Track) {
         self.pending_next_idx = None;
         if let Some(pos) = self.queue.iter().position(|t| t.id == track.id) {
@@ -728,7 +1038,9 @@ impl App {
             self.play_track(track, Some(pos));
         } else {
             self.queue.push(track.clone());
-            let pos = self.queue.len() - 1;
+            let mut pos = self.queue.len() - 1;
+            let dropped = self.trim_queue();
+            pos = pos.saturating_sub(dropped).min(self.queue.len().saturating_sub(1));
             self.queue_idx = pos;
             self.play_track(track, Some(pos));
         }
@@ -742,10 +1054,12 @@ impl App {
             };
             let title = track.title.clone();
             self.queue.insert(insert_at, track);
+            self.trim_queue();
             self.status_msg = format!("Playing next: {title}");
         } else {
             let title = track.title.clone();
             self.queue.push(track);
+            self.trim_queue();
             let count = self.queue.len();
             self.status_msg = format!("Queued: {title} (#{count})");
         }
@@ -851,8 +1165,8 @@ impl App {
         }
         let idx = if let Some(pending) = self.pending_next_idx.take() {
             pending.min(self.queue.len() - 1)
-        } else if self.repeat && self.repeat_one && self.current_index.is_some() {
-            self.current_index.unwrap().min(self.queue.len() - 1)
+        } else if let Some(cur) = self.current_index.filter(|_| self.repeat && self.repeat_one) {
+            cur.min(self.queue.len() - 1)
         } else if self.shuffle {
             let len = self.queue.len();
             if len > 1 {
@@ -1042,21 +1356,45 @@ impl App {
                     }
                 }
             }
+            PromptMode::RenamePlaylist(old_name) => {
+                match self.store.rename_playlist(&old_name, &name) {
+                    Ok(pl) => {
+                        if self.active_playlist_name.as_deref() == Some(old_name.as_str()) {
+                            self.active_playlist_name = Some(pl.name.clone());
+                        }
+                        let playlists = self.store.playlists();
+                        self.playlist_idx = playlists
+                            .iter()
+                            .position(|p| p.name == pl.name)
+                            .unwrap_or(0);
+                        self.status_msg = format!("Renamed playlist to: {}", pl.name);
+                    }
+                    Err(err) => {
+                        self.status_msg = format!("Rename failed: {err}");
+                    }
+                }
+            }
         }
     }
 
     pub fn handle_bg_event(&mut self, ev: BgEvent) {
         match ev {
             BgEvent::SearchFinished {
+                gen,
                 query: _,
                 result,
                 artists,
                 albums,
             } => {
+                if gen != self.search_gen {
+                    return;
+                }
                 self.searching = false;
                 self.artists = artists;
                 self.albums = albums;
                 self.search_tab = SearchTab::Songs;
+                self.list_filter.clear();
+                self.filter_mode = false;
                 match result {
                     Ok(results) => {
                         let count = results.len();
@@ -1064,7 +1402,7 @@ impl App {
                         let alc = self.albums.len();
                         self.tracks = results;
                         self.active_playlist_name = None;
-                        self.view = View::Tracks;
+                        self.set_view(View::Tracks);
                         self.selected = 0;
                         self.scroll = 0;
                         self.status_msg = if count > 0 || ac > 0 || alc > 0 {
@@ -1080,13 +1418,15 @@ impl App {
             }
             BgEvent::CollectionLoaded { name, result } => {
                 self.searching = false;
+                self.list_filter.clear();
+                self.filter_mode = false;
                 match result {
                     Ok(results) => {
                         let count = results.len();
                         self.tracks = results;
                         self.active_playlist_name = Some(name.clone());
                         self.search_tab = SearchTab::Songs;
-                        self.view = View::Tracks;
+                        self.set_view(View::Tracks);
                         self.selected = 0;
                         self.scroll = 0;
                         self.status_msg = format!("{name}: {count} tracks");
@@ -1101,6 +1441,10 @@ impl App {
                     self.play_loading = false;
                     self.play_grace_ticks = 25; // ~3s grace for mpv loadfile transition
                     self.loading_ticks = 0;
+                    if let Some(pos) = self.pending_resume_pos.take() {
+                        self.state.position = pos;
+                        self.emit(Effect::SeekAbsolute(pos));
+                    }
                     // Only prefetch next track after current track has actually started playing
                     if !self.repeat && !self.shuffle {
                         if let Some(i) = self.current_index {
@@ -1131,7 +1475,9 @@ impl App {
                 self.status_msg = format!("Playback error: {err}");
                 // Cap consecutive auto-skips so a temporary outage never cascades through the queue
                 if self.queue.len() > 1 && self.consecutive_errors <= 1 {
+                    let errs = self.consecutive_errors;
                     self.play_next();
+                    self.consecutive_errors = errs;
                 }
             }
             BgEvent::VolumeUpdated { volume, muted } => {
@@ -1163,7 +1509,15 @@ impl App {
                 } else if self.was_playing && st.idle && self.current_track.is_some() {
                     self.was_playing = false;
                     self.loading_ticks = 0;
-                    self.play_next();
+                    if self.sleep_timer_mode == SleepTimerMode::EndOfTrack {
+                        self.sleep_timer_mode = SleepTimerMode::Off;
+                        self.sleep_deadline = None;
+                        self.state.paused = true;
+                        self.state.position = 0.0;
+                        self.status_msg = "Sleep timer stopped at end of track".to_string();
+                    } else {
+                        self.play_next();
+                    }
                 } else if !self.was_playing && st.idle {
                     if let Some(track) = self.current_track.clone() {
                         self.loading_ticks += 1;
@@ -1182,14 +1536,16 @@ impl App {
                                 self.consecutive_errors = self.consecutive_errors.saturating_add(1);
                                 self.status_msg = format!("Skipped unplayable: {}", track.title);
                                 if self.queue.len() > 1 && self.consecutive_errors <= 1 {
+                                    let errs = self.consecutive_errors;
                                     self.play_next();
+                                    self.consecutive_errors = errs;
                                 }
                             }
                         }
                     }
                 }
             }
-            BgEvent::MprisPlayPause => self.emit(Effect::TogglePause),
+            BgEvent::MprisPlayPause => self.toggle_play_pause(),
             BgEvent::MprisNext => self.play_next(),
             BgEvent::MprisPrevious => self.play_prev(),
             BgEvent::MprisStop => {
@@ -1200,7 +1556,36 @@ impl App {
                 self.state.duration = 0.0;
                 self.emit(Effect::Stop);
             }
-            BgEvent::MprisSeek(secs) => self.emit(Effect::Seek(secs)),
+            BgEvent::MprisSeek(secs) => self.seek_relative(secs),
+            BgEvent::MprisSetPosition(pos_s) => self.seek_absolute(pos_s),
+            BgEvent::MprisSetLoopStatus(status) => {
+                match status.as_str() {
+                    "Track" => {
+                        self.repeat = true;
+                        self.repeat_one = true;
+                        self.status_msg = "Repeat: One".to_string();
+                    }
+                    "Playlist" => {
+                        self.repeat = true;
+                        self.repeat_one = false;
+                        self.status_msg = "Repeat: All".to_string();
+                    }
+                    _ => {
+                        self.repeat = false;
+                        self.repeat_one = false;
+                        self.status_msg = "Repeat: Off".to_string();
+                    }
+                }
+                self.save_settings();
+            }
+            BgEvent::MprisSetShuffle(sh) => {
+                self.shuffle = sh;
+                self.status_msg = format!("Shuffle: {}", if self.shuffle { "On" } else { "Off" });
+                self.save_settings();
+            }
+            BgEvent::MprisSetVolume(vol) => {
+                self.set_volume((vol.clamp(0.0, 1.0) * 100.0).round() as i32);
+            }
             BgEvent::DevicesListed(devs) => {
                 self.devices = devs;
                 if self.device_idx >= self.devices.len() {
@@ -1223,11 +1608,19 @@ impl App {
                                 added += 1;
                             }
                         }
+                        let dropped = self.trim_queue();
                         if auto_play {
                             if added > 0 {
-                                self.play_index(start_idx);
-                            } else if !self.queue.is_empty() {
+                                let play_at = start_idx.saturating_sub(dropped);
+                                if play_at < self.queue.len() {
+                                    self.play_index(play_at);
+                                } else {
+                                    self.status_msg = "End of queue — no new radio tracks".to_string();
+                                }
+                            } else if self.repeat && !self.queue.is_empty() {
                                 self.play_index(0);
+                            } else {
+                                self.status_msg = "End of queue — no new radio tracks".to_string();
                             }
                         } else if added > 0 && !self.play_loading && !self.repeat && !self.shuffle {
                             if let Some(cur) = self.current_index {
@@ -1239,9 +1632,10 @@ impl App {
                     }
                     Err(e) => {
                         if auto_play {
-                            self.status_msg = format!("Radio error: {e}");
-                            if !self.queue.is_empty() {
+                            if self.repeat && !self.queue.is_empty() {
                                 self.play_index(0);
+                            } else {
+                                self.status_msg = format!("Radio error: {e}");
                             }
                         }
                     }
@@ -1259,6 +1653,8 @@ impl App {
             BgEvent::LyricsLoaded { track_id, result } => {
                 if self.lyrics_track_id.as_deref() == Some(&track_id) {
                     self.lyrics_loading = false;
+                    self.lyrics_scroll = 0;
+                    self.lyrics_sel_idx = None;
                     match result {
                         Ok(data) => {
                             self.lyrics_data = Some(data);
@@ -1273,19 +1669,84 @@ impl App {
         }
     }
 
+    fn scroll_lyrics(&mut self, delta: isize) {
+        match &self.lyrics_data {
+            Some(LyricsData::Synced(items)) if !items.is_empty() => {
+                let base = self
+                    .lyrics_sel_idx
+                    .or_else(|| crate::lyrics::active_lyric_index(items, self.state.position))
+                    .unwrap_or(0);
+                let next = if delta >= 0 {
+                    (base + delta as usize).min(items.len() - 1)
+                } else {
+                    base.saturating_sub((-delta) as usize)
+                };
+                self.lyrics_sel_idx = Some(next);
+            }
+            Some(LyricsData::Plain(items)) if !items.is_empty() => {
+                let next = if delta >= 0 {
+                    (self.lyrics_scroll + delta as usize).min(items.len().saturating_sub(1))
+                } else {
+                    self.lyrics_scroll.saturating_sub((-delta) as usize)
+                };
+                self.lyrics_scroll = next;
+            }
+            _ => {}
+        }
+    }
+
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> bool {
+        let any_modal = self.show_help
+            || self.history_modal_open
+            || self.add_picker_open
+            || self.prompt_mode.is_some()
+            || self.devices_modal_open;
+        if any_modal {
+            match mouse.kind {
+                MouseEventKind::ScrollDown if self.show_help => {
+                    self.help_scroll = self.help_scroll.saturating_add(2);
+                }
+                MouseEventKind::ScrollUp if self.show_help => {
+                    self.help_scroll = self.help_scroll.saturating_sub(2);
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if self.devices_modal_open {
+                        self.devices_modal_open = false;
+                    } else if self.show_help {
+                        self.show_help = false;
+                    }
+                }
+                _ => {}
+            }
+            return true;
+        }
         match mouse.kind {
             MouseEventKind::ScrollDown => {
                 if self.show_help {
                     self.help_scroll = self.help_scroll.saturating_add(2);
                 } else {
                     match self.view {
-                        View::Home => self.move_home_selection(1),
-                        View::Tracks if !self.tracks.is_empty() => {
-                            self.selected = (self.selected + 1).min(self.tracks.len() - 1);
+                        View::Home => {
+                            let max_idx = Self::home_nav_targets().len().saturating_sub(1);
+                            self.home_nav_idx = (self.home_nav_idx + 1).min(max_idx);
                         }
-                        View::Queue if !self.queue.is_empty() => {
-                            self.queue_idx = (self.queue_idx + 1).min(self.queue.len() - 1);
+                        View::Tracks => match self.search_tab {
+                            SearchTab::Songs => {
+                                self.selected = self.navigate_visible_row(self.selected, 1, self.tracks.len());
+                            }
+                            SearchTab::Artists if !self.artists.is_empty() => {
+                                self.selected = (self.selected + 1).min(self.artists.len() - 1);
+                            }
+                            SearchTab::Albums if !self.albums.is_empty() => {
+                                self.selected = (self.selected + 1).min(self.albums.len() - 1);
+                            }
+                            _ => {}
+                        },
+                        View::Queue => {
+                            if !self.queue.is_empty() {
+                                self.queue_idx =
+                                    self.navigate_visible_row(self.queue_idx, 1, self.queue.len());
+                            }
                         }
                         View::Playlists => {
                             let playlists = self.store.playlists();
@@ -1295,13 +1756,16 @@ impl App {
                                     self.playlist_track_idx = 0;
                                 } else if let Some(pl) = self.current_playlist() {
                                     if !pl.tracks.is_empty() {
-                                        self.playlist_track_idx =
-                                            (self.playlist_track_idx + 1).min(pl.tracks.len() - 1);
+                                        self.playlist_track_idx = self.navigate_visible_row(
+                                            self.playlist_track_idx,
+                                            1,
+                                            pl.tracks.len(),
+                                        );
                                     }
                                 }
                             }
                         }
-                        _ => {}
+                        View::Lyrics => self.scroll_lyrics(1),
                     }
                 }
             }
@@ -1310,31 +1774,38 @@ impl App {
                     self.help_scroll = self.help_scroll.saturating_sub(2);
                 } else {
                     match self.view {
-                        View::Home => self.move_home_selection(-1),
-                        View::Tracks => self.selected = self.selected.saturating_sub(1),
-                        View::Queue => self.queue_idx = self.queue_idx.saturating_sub(1),
+                        View::Home => {
+                            self.home_nav_idx = self.home_nav_idx.saturating_sub(1);
+                        }
+                        View::Tracks => match self.search_tab {
+                            SearchTab::Songs => {
+                                self.selected = self.navigate_visible_row(self.selected, -1, self.tracks.len());
+                            }
+                            SearchTab::Artists | SearchTab::Albums => {
+                                self.selected = self.selected.saturating_sub(1);
+                            }
+                        },
+                        View::Queue => {
+                            self.queue_idx = self.navigate_visible_row(self.queue_idx, -1, self.queue.len());
+                        }
                         View::Playlists => {
                             if self.playlist_focus == PlaylistFocus::List {
                                 self.playlist_idx = self.playlist_idx.saturating_sub(1);
                                 self.playlist_track_idx = 0;
                             } else {
-                                self.playlist_track_idx = self.playlist_track_idx.saturating_sub(1);
+                                let len = self.current_playlist().map(|p| p.tracks.len()).unwrap_or(0);
+                                self.playlist_track_idx =
+                                    self.navigate_visible_row(self.playlist_track_idx, -1, len);
                             }
                         }
-                        _ => {}
+                        View::Lyrics => self.scroll_lyrics(-1),
                     }
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
-                if self.devices_modal_open {
-                    self.devices_modal_open = false;
-                    return true;
-                }
                 if let Some(b) = self.logo_btn_bounds {
                     if mouse.row == b.y && mouse.column >= b.x && mouse.column < b.x.saturating_add(b.width) {
-                        self.view = View::Home;
-                        self.list_filter.clear();
-                        self.filter_mode = false;
+                        self.set_view(View::Home);
                         self.input_mode = false;
                         return true;
                     }
@@ -1364,6 +1835,16 @@ impl App {
                         return true;
                     }
                 }
+                for (b, tab) in self.search_tab_bounds.clone() {
+                    if mouse.row == b.y && mouse.column >= b.x && mouse.column < b.x.saturating_add(b.width) {
+                        self.search_tab = tab;
+                        self.selected = 0;
+                        self.scroll = 0;
+                        self.list_filter.clear();
+                        self.filter_mode = false;
+                        return true;
+                    }
+                }
                 for (b, col) in self.col_header_bounds.clone() {
                     if mouse.row == b.y && mouse.column >= b.x && mouse.column < b.x.saturating_add(b.width) {
                         self.toggle_sort(col);
@@ -1372,40 +1853,15 @@ impl App {
                 }
                 for (b, target) in self.sidebar_item_bounds.clone() {
                     if mouse.row == b.y && mouse.column >= b.x && mouse.column < b.x.saturating_add(b.width) {
-                        match target.as_str() {
-                            "home" => { self.view = View::Home; self.active_playlist_name = None; }
-                            "search" => { self.input_mode = true; self.search_hist_idx = -1; self.search_draft = self.query.clone(); }
-                            "liked" => {
-                                self.active_playlist_name = Some("liked songs".to_string());
-                                let saved = self.store.saved();
-                                self.tracks = if !saved.is_empty() {
-                                    saved
-                                } else {
-                                    self.store.history()
-                                };
-                                self.view = View::Tracks;
-                                self.selected = 0;
-                                self.scroll = 0;
-                            }
-                            "history" => {
-                                self.active_playlist_name = Some("history".to_string());
-                                self.tracks = self.store.history();
-                                self.view = View::Tracks;
-                                self.selected = 0;
-                                self.scroll = 0;
-                            }
-                            "devices" => { self.open_devices_modal(); }
-                            s if s.starts_with("playlist:") => {
-                                let name = s.trim_start_matches("playlist:");
-                                if let Some(pl) = self.store.playlists().iter().find(|p| p.name == name).cloned() {
-                                    self.active_playlist_name = Some(pl.name);
-                                    self.tracks = pl.tracks;
-                                    self.view = View::Tracks;
-                                    self.selected = 0;
-                                    self.scroll = 0;
+                        if let Some(rest) = target.strip_prefix("mix:") {
+                            if let Ok(idx) = rest.parse::<usize>() {
+                                if let Some((_lbl, q)) = crate::model::QUICK_MIXES.get(idx) {
+                                    self.query = (*q).to_string();
+                                    self.start_search(q);
                                 }
                             }
-                            _ => {}
+                        } else {
+                            self.open_sidebar_target(&target);
                         }
                         return true;
                     }
@@ -1424,7 +1880,7 @@ impl App {
                 }
                 if let Some(b) = self.np_title_bounds {
                     if mouse.row == b.y && mouse.column >= b.x && mouse.column < b.x.saturating_add(b.width) {
-                        self.view = View::Queue;
+                        self.set_view(View::Queue);
                         if let Some(i) = self.current_index { self.queue_idx = i; }
                         return true;
                     }
@@ -1434,18 +1890,10 @@ impl App {
                         && mouse.column >= bounds.x
                         && mouse.column < bounds.x.saturating_add(bounds.width)
                     {
-                        if self.show_help {
-                            self.show_help = false;
-                        } else {
-                            self.help_scroll = 0;
-                            self.show_help = true;
-                        }
+                        self.help_scroll = 0;
+                        self.show_help = true;
                         return true;
                     }
-                }
-                if self.show_help {
-                    self.show_help = false;
-                    return true;
                 }
                 if let Some(b) = self.prev_btn_bounds {
                     if mouse.row == b.y && mouse.column >= b.x && mouse.column < b.x.saturating_add(b.width) {
@@ -1464,7 +1912,7 @@ impl App {
                         && mouse.column >= pbb.x
                         && mouse.column < pbb.x.saturating_add(pbb.width)
                     {
-                        self.emit(Effect::TogglePause);
+                        self.toggle_play_pause();
                         return true;
                     }
                 }
@@ -1492,114 +1940,134 @@ impl App {
                     if mouse.row == pb.y
                         && mouse.column >= pb.x
                         && mouse.column < pb.x.saturating_add(pb.width)
-                        && self.state.duration > 0.0
+                        && self.effective_duration() > 0.0
                     {
+                        let dur = self.effective_duration();
                         let ratio = (mouse.column - pb.x) as f64 / (pb.width.max(1) as f64);
-                        let target = (ratio * self.state.duration).clamp(0.0, self.state.duration);
-                        let delta = (target - self.state.position).round() as i64;
-                        self.emit(Effect::Seek(delta));
+                        let target = (ratio * dur).clamp(0.0, dur);
+                        self.seek_absolute(target);
                         return true;
                     }
                 }
-                if let Some(lb) = self.list_bounds {
-                    if lb.height >= 3
-                        && mouse.column > lb.x
-                        && mouse.column < lb.x.saturating_add(lb.width).saturating_sub(1)
-                        && mouse.row > lb.y
-                        && mouse.row < lb.y.saturating_add(lb.height).saturating_sub(1)
+                if self.view == View::Lyrics {
+                    for (b, idx) in self.lyrics_line_bounds.clone() {
+                        if mouse.row == b.y
+                            && mouse.column >= b.x
+                            && mouse.column < b.x.saturating_add(b.width)
+                        {
+                            let target_time = match &self.lyrics_data {
+                                Some(LyricsData::Synced(items)) => items.get(idx).map(|i| i.time_s),
+                                _ => None,
+                            };
+                            if let Some(t) = target_time {
+                                self.lyrics_sel_idx = None;
+                                self.seek_absolute(t);
+                            }
+                            return true;
+                        }
+                    }
+                }
+                if let Some(tb) = self.table_rows_bounds {
+                    if mouse.column >= tb.x
+                        && mouse.column < tb.x.saturating_add(tb.width)
+                        && mouse.row >= tb.y
+                        && mouse.row < tb.y.saturating_add(tb.height)
                     {
-                        let row_off = (mouse.row - (lb.y + 1)) as usize;
+                        let row_off = (mouse.row - tb.y) as usize;
                         match self.view {
                             View::Tracks => {
-                                let idx = self.scroll + row_off;
-                                if idx < self.tracks.len() {
-                                    if self.selected == idx {
-                                        self.play_from_tracks(idx);
-                                    } else {
-                                        self.selected = idx;
+                                if self.search_tab == SearchTab::Songs {
+                                    if let Some(&actual_idx) = self.visible_row_indices.get(self.table_scroll + row_off) {
+                                        if self.selected == actual_idx {
+                                            self.play_from_tracks(actual_idx);
+                                        } else {
+                                            self.selected = actual_idx;
+                                        }
                                     }
-                                }
-                            }
-                            View::Queue => {
-                                let idx = self.queue_scroll + row_off;
-                                if idx < self.queue.len() {
-                                    if self.queue_idx == idx {
-                                        self.play_index(idx);
+                                    return true;
+                                } else {
+                                    let idx = self.scroll + row_off;
+                                    let len = if self.search_tab == SearchTab::Artists {
+                                        self.artists.len()
                                     } else {
-                                        self.queue_idx = idx;
-                                    }
-                                }
-                            }
-                            View::Home => {
-                                let idx = self.scroll + row_off;
-                                let rows = self.home_rows();
-                                if let Some(row) = rows.get(idx).cloned() {
-                                    if row.kind != HomeRowKind::Header {
+                                        self.albums.len()
+                                    };
+                                    if idx < len {
                                         if self.selected == idx {
-                                            if row.kind == HomeRowKind::Playlist {
-                                                if let Some(pl) = self
-                                                    .store
-                                                    .playlists()
-                                                    .into_iter()
-                                                    .find(|p| p.name == row.playlist_name)
-                                                {
-                                                    self.activate_playlist(&pl, 0);
+                                            if self.search_tab == SearchTab::Artists {
+                                                if let Some(artist) = self.artists.get(idx).cloned() {
+                                                    self.searching = true;
+                                                    self.status_msg = format!("Loading artist: {}...", artist.name);
+                                                    self.emit(Effect::BrowseCollection {
+                                                        name: artist.name,
+                                                        browse_id: artist.browse_id,
+                                                    });
                                                 }
-                                            } else if let Some(track) = row.track {
-                                                self.play_from_home(track);
+                                            } else if let Some(album) = self.albums.get(idx).cloned() {
+                                                self.searching = true;
+                                                self.status_msg = format!("Loading album: {}...", album.name);
+                                                self.emit(Effect::BrowseCollection {
+                                                    name: album.name,
+                                                    browse_id: album.browse_id,
+                                                });
                                             }
                                         } else {
                                             self.selected = idx;
                                         }
                                     }
-                                }
-                            }
-                            _ => {}
-                        }
-                        if self.view == View::Playlists {
-                            if let Some(pb) = self.playlist_list_bounds {
-                                if pb.height >= 3
-                                    && mouse.column > pb.x
-                                    && mouse.column < pb.x.saturating_add(pb.width).saturating_sub(1)
-                                    && mouse.row > pb.y
-                                    && mouse.row < pb.y.saturating_add(pb.height).saturating_sub(1)
-                                {
-                                    self.playlist_focus = PlaylistFocus::List;
-                                    let idx = (mouse.row - (pb.y + 1)) as usize;
-                                    let pls = self.store.playlists();
-                                    if idx < pls.len() {
-                                        if self.playlist_idx == idx {
-                                            let pl = pls[idx].clone();
-                                            self.activate_playlist(&pl, 0);
-                                        } else {
-                                            self.playlist_idx = idx;
-                                            self.playlist_track_idx = 0;
-                                        }
-                                    }
                                     return true;
                                 }
                             }
-                            if let Some(tb) = self.playlist_tracks_bounds {
-                                if tb.height >= 3
-                                    && mouse.column > tb.x
-                                    && mouse.column < tb.x.saturating_add(tb.width).saturating_sub(1)
-                                    && mouse.row > tb.y
-                                    && mouse.row < tb.y.saturating_add(tb.height).saturating_sub(1)
-                                {
-                                    self.playlist_focus = PlaylistFocus::Tracks;
-                                    let idx = (mouse.row - (tb.y + 1)) as usize;
+                            View::Queue => {
+                                if let Some(&actual_idx) = self.visible_row_indices.get(self.table_scroll + row_off) {
+                                    if self.queue_idx == actual_idx {
+                                        self.play_index(actual_idx);
+                                    } else {
+                                        self.queue_idx = actual_idx;
+                                    }
+                                }
+                                return true;
+                            }
+                            View::Playlists => {
+                                self.playlist_focus = PlaylistFocus::Tracks;
+                                if let Some(&actual_idx) = self.visible_row_indices.get(self.table_scroll + row_off) {
                                     if let Some(pl) = self.current_playlist() {
-                                        if idx < pl.tracks.len() {
-                                            if self.playlist_track_idx == idx {
-                                                self.activate_playlist(&pl, idx);
+                                        if actual_idx < pl.tracks.len() {
+                                            if self.playlist_track_idx == actual_idx {
+                                                self.activate_playlist(&pl, actual_idx);
                                             } else {
-                                                self.playlist_track_idx = idx;
+                                                self.playlist_track_idx = actual_idx;
                                             }
                                         }
                                     }
-                                    return true;
+                                }
+                                return true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if self.view == View::Playlists {
+                    if let Some(pb) = self.playlist_list_bounds {
+                        if pb.height >= 4
+                            && mouse.column > pb.x
+                            && mouse.column < pb.x.saturating_add(pb.width).saturating_sub(1)
+                            && mouse.row >= pb.y + 3
+                            && mouse.row < pb.y.saturating_add(pb.height).saturating_sub(1)
+                        {
+                            self.playlist_focus = PlaylistFocus::List;
+                            let idx = self.playlist_list_scroll + (mouse.row - (pb.y + 3)) as usize;
+                            let pls = self.store.playlists();
+                            if idx < pls.len() {
+                                if self.playlist_idx == idx {
+                                    let pl = pls[idx].clone();
+                                    self.activate_playlist(&pl, 0);
+                                } else {
+                                    self.playlist_idx = idx;
+                                    self.playlist_track_idx = 0;
                                 }
                             }
+                            return true;
                         }
                     }
                 }
@@ -1959,7 +2427,7 @@ impl App {
                 }
                 KeyCode::Char('f') | KeyCode::Char('F') => self.set_volume(100),
                 KeyCode::Char('m') => self.toggle_mute(),
-                KeyCode::Char(' ') => self.emit(Effect::TogglePause),
+                KeyCode::Char(' ') => self.toggle_play_pause(),
                 _ => {}
             }
             return true;
@@ -1975,25 +2443,43 @@ impl App {
                 self.filter_mode = true;
                 self.input_mode = false;
             }
+            KeyCode::Char('r')
+                if self.view == View::Playlists && self.playlist_focus == PlaylistFocus::List =>
+            {
+                if let Some(pl) = self.current_playlist() {
+                    self.prompt_text = pl.name.clone();
+                    self.prompt_mode = Some(PromptMode::RenamePlaylist(pl.name));
+                }
+            }
+            KeyCode::Char('e')
+                if self.view == View::Playlists && self.playlist_focus == PlaylistFocus::List =>
+            {
+                if let Some(pl) = self.current_playlist() {
+                    self.prompt_text = pl.name.clone();
+                    self.prompt_mode = Some(PromptMode::RenamePlaylist(pl.name));
+                }
+            }
             KeyCode::Char('s') => {
                 self.shuffle = !self.shuffle;
                 self.status_msg = format!("Shuffle: {}", if self.shuffle { "On" } else { "Off" });
                 self.save_settings();
             }
             KeyCode::Char('r') => self.cycle_repeat(),
+            KeyCode::Char('D') => self.open_devices_modal(),
+            KeyCode::Char('z') => self.cycle_sleep_timer(),
             KeyCode::Char('v') => self.volume_mode = true,
             KeyCode::Char('m') => self.toggle_mute(),
             KeyCode::Char('h') | KeyCode::Char('H') => {
-                self.view = View::Home;
+                self.set_view(View::Home);
                 self.selected = 1;
                 self.scroll = 0;
             }
             KeyCode::Char('P') => {
-                self.view = View::Playlists;
+                self.set_view(View::Playlists);
                 self.playlist_focus = PlaylistFocus::List;
             }
             KeyCode::Char('Q') => {
-                self.view = View::Queue;
+                self.set_view(View::Queue);
                 if !self.queue.is_empty() {
                     self.queue_idx = self.queue_idx.min(self.queue.len() - 1);
                 } else {
@@ -2003,16 +2489,16 @@ impl App {
             }
             KeyCode::Char('t') => {
                 if !self.tracks.is_empty() {
-                    self.view = View::Tracks;
+                    self.set_view(View::Tracks);
                     self.selected = self.selected.min(self.tracks.len() - 1);
                     self.scroll = 0;
                 }
             }
             KeyCode::Char('L') => {
                 if self.view == View::Lyrics {
-                    self.view = View::Home;
+                    self.set_view(View::Home);
                 } else {
-                    self.view = View::Lyrics;
+                    self.set_view(View::Lyrics);
                     if let Some(track) = self.current_track.clone() {
                         self.request_lyrics(&track);
                     }
@@ -2041,17 +2527,17 @@ impl App {
                         };
                     }
                 } else if self.view == View::Tracks && !self.queue.is_empty() {
-                    self.view = View::Queue;
+                    self.set_view(View::Queue);
                     self.queue_idx = self.queue_idx.min(self.queue.len() - 1);
                 } else if !self.tracks.is_empty() {
-                    self.view = View::Tracks;
+                    self.set_view(View::Tracks);
                     self.selected = self.selected.min(self.tracks.len() - 1);
                     self.scroll = 0;
                 } else if !self.queue.is_empty() {
-                    self.view = View::Queue;
+                    self.set_view(View::Queue);
                     self.queue_idx = self.queue_idx.min(self.queue.len() - 1);
                 } else {
-                    self.view = View::Playlists;
+                    self.set_view(View::Playlists);
                     self.playlist_focus = PlaylistFocus::List;
                 }
             }
@@ -2153,10 +2639,14 @@ impl App {
                     }
                 }
             }
-            KeyCode::Down if self.view == View::Queue && key.modifiers.contains(KeyModifiers::SHIFT) => {
+            KeyCode::Down
+                if self.view == View::Queue && key.modifiers.contains(KeyModifiers::SHIFT) =>
+            {
                 self.move_queue_item(1);
             }
-            KeyCode::Up if self.view == View::Queue && key.modifiers.contains(KeyModifiers::SHIFT) => {
+            KeyCode::Up
+                if self.view == View::Queue && key.modifiers.contains(KeyModifiers::SHIFT) =>
+            {
                 self.move_queue_item(-1);
             }
             KeyCode::Char('J') | KeyCode::Char(']') if self.view == View::Queue => {
@@ -2165,8 +2655,35 @@ impl App {
             KeyCode::Char('K') | KeyCode::Char('[') if self.view == View::Queue => {
                 self.move_queue_item(-1);
             }
+            KeyCode::Down
+                if self.view == View::Playlists
+                    && self.playlist_focus == PlaylistFocus::Tracks
+                    && key.modifiers.contains(KeyModifiers::SHIFT) =>
+            {
+                self.move_playlist_track(1);
+            }
+            KeyCode::Up
+                if self.view == View::Playlists
+                    && self.playlist_focus == PlaylistFocus::Tracks
+                    && key.modifiers.contains(KeyModifiers::SHIFT) =>
+            {
+                self.move_playlist_track(-1);
+            }
+            KeyCode::Char('J') | KeyCode::Char(']')
+                if self.view == View::Playlists && self.playlist_focus == PlaylistFocus::Tracks =>
+            {
+                self.move_playlist_track(1);
+            }
+            KeyCode::Char('K') | KeyCode::Char('[')
+                if self.view == View::Playlists && self.playlist_focus == PlaylistFocus::Tracks =>
+            {
+                self.move_playlist_track(-1);
+            }
             KeyCode::Down | KeyCode::Char('j') => match self.view {
-                View::Home => self.move_home_selection(1),
+                View::Home => {
+                    let max_idx = Self::home_nav_targets().len().saturating_sub(1);
+                    self.home_nav_idx = (self.home_nav_idx + 1).min(max_idx);
+                }
                 View::Playlists => {
                     let playlists = self.store.playlists();
                     if self.playlist_focus == PlaylistFocus::List && !playlists.is_empty() {
@@ -2175,31 +2692,40 @@ impl App {
                     } else if self.playlist_focus == PlaylistFocus::Tracks {
                         if let Some(pl) = self.current_playlist() {
                             if !pl.tracks.is_empty() {
-                                self.playlist_track_idx =
-                                    (self.playlist_track_idx + 1).min(pl.tracks.len() - 1);
+                                self.playlist_track_idx = self.navigate_visible_row(
+                                    self.playlist_track_idx,
+                                    1,
+                                    pl.tracks.len(),
+                                );
                             }
                         }
                     }
                 }
-                View::Tracks => {
-                    let len = match self.search_tab {
-                        SearchTab::Songs => self.tracks.len(),
-                        SearchTab::Artists => self.artists.len(),
-                        SearchTab::Albums => self.albums.len(),
-                    };
-                    if len > 0 {
-                        self.selected = (self.selected + 1).min(len - 1);
+                View::Tracks => match self.search_tab {
+                    SearchTab::Songs => {
+                        self.selected =
+                            self.navigate_visible_row(self.selected, 1, self.tracks.len());
                     }
-                }
+                    SearchTab::Artists if !self.artists.is_empty() => {
+                        self.selected = (self.selected + 1).min(self.artists.len() - 1);
+                    }
+                    SearchTab::Albums if !self.albums.is_empty() => {
+                        self.selected = (self.selected + 1).min(self.albums.len() - 1);
+                    }
+                    _ => {}
+                },
                 View::Queue => {
                     if !self.queue.is_empty() {
-                        self.queue_idx = (self.queue_idx + 1).min(self.queue.len() - 1);
+                        self.queue_idx =
+                            self.navigate_visible_row(self.queue_idx, 1, self.queue.len());
                     }
                 }
-                View::Lyrics => {}
+                View::Lyrics => self.scroll_lyrics(1),
             },
             KeyCode::Up | KeyCode::Char('k') => match self.view {
-                View::Home => self.move_home_selection(-1),
+                View::Home => {
+                    self.home_nav_idx = self.home_nav_idx.saturating_sub(1);
+                }
                 View::Playlists => {
                     let playlists = self.store.playlists();
                     if self.playlist_focus == PlaylistFocus::List && !playlists.is_empty() {
@@ -2211,65 +2737,67 @@ impl App {
                     } else if self.playlist_focus == PlaylistFocus::Tracks {
                         if let Some(pl) = self.current_playlist() {
                             if !pl.tracks.is_empty() {
-                                self.playlist_track_idx = self
-                                    .playlist_track_idx
-                                    .min(pl.tracks.len() - 1)
-                                    .saturating_sub(1);
+                                self.playlist_track_idx = self.navigate_visible_row(
+                                    self.playlist_track_idx,
+                                    -1,
+                                    pl.tracks.len(),
+                                );
                             }
                         }
                     }
                 }
-                View::Tracks => {
-                    let len = match self.search_tab {
-                        SearchTab::Songs => self.tracks.len(),
-                        SearchTab::Artists => self.artists.len(),
-                        SearchTab::Albums => self.albums.len(),
-                    };
-                    if len > 0 {
-                        self.selected = self.selected.min(len - 1).saturating_sub(1);
+                View::Tracks => match self.search_tab {
+                    SearchTab::Songs => {
+                        self.selected =
+                            self.navigate_visible_row(self.selected, -1, self.tracks.len());
                     }
-                }
+                    SearchTab::Artists | SearchTab::Albums => {
+                        self.selected = self.selected.saturating_sub(1);
+                    }
+                },
                 View::Queue => {
                     if !self.queue.is_empty() {
-                        self.queue_idx = self
-                            .queue_idx
-                            .min(self.queue.len() - 1)
-                            .saturating_sub(1);
+                        self.queue_idx =
+                            self.navigate_visible_row(self.queue_idx, -1, self.queue.len());
                     }
                 }
-                View::Lyrics => {}
+                View::Lyrics => self.scroll_lyrics(-1),
             },
+            KeyCode::Char(c @ '1'..='5') if self.view == View::Home => {
+                let idx = (c as u8 - b'1') as usize;
+                if let Some((_lbl, q)) = crate::model::QUICK_MIXES.get(idx) {
+                    self.query = (*q).to_string();
+                    self.start_search(q);
+                }
+            }
             KeyCode::Char('1') if self.view == View::Tracks => {
                 self.search_tab = SearchTab::Songs;
                 self.selected = 0;
                 self.scroll = 0;
+                self.list_filter.clear();
+                self.filter_mode = false;
             }
             KeyCode::Char('2') if self.view == View::Tracks => {
                 self.search_tab = SearchTab::Artists;
                 self.selected = 0;
                 self.scroll = 0;
+                self.list_filter.clear();
+                self.filter_mode = false;
             }
             KeyCode::Char('3') if self.view == View::Tracks => {
                 self.search_tab = SearchTab::Albums;
                 self.selected = 0;
                 self.scroll = 0;
+                self.list_filter.clear();
+                self.filter_mode = false;
             }
             KeyCode::Enter => match self.view {
                 View::Home => {
-                    let rows = self.home_rows();
-                    if let Some(row) = rows.get(self.selected).cloned() {
-                        if row.kind == HomeRowKind::Playlist {
-                            if let Some(pl) = self
-                                .store
-                                .playlists()
-                                .into_iter()
-                                .find(|p| p.name == row.playlist_name)
-                            {
-                                self.activate_playlist(&pl, 0);
-                            }
-                        } else if let Some(track) = row.track {
-                            self.play_from_home(track);
-                        }
+                    let targets = Self::home_nav_targets();
+                    let idx = self.home_nav_idx.min(targets.len() - 1);
+                    let target = targets[idx];
+                    if target != "home" {
+                        self.open_sidebar_target(target);
                     }
                 }
                 View::Playlists => {
@@ -2319,14 +2847,25 @@ impl App {
                         self.play_index(sel);
                     }
                 }
-                View::Lyrics => {}
+                View::Lyrics => {
+                    let target_time = match &self.lyrics_data {
+                        Some(LyricsData::Synced(items)) => {
+                            self.lyrics_sel_idx.and_then(|i| items.get(i).map(|l| l.time_s))
+                        }
+                        _ => None,
+                    };
+                    if let Some(t) = target_time {
+                        self.lyrics_sel_idx = None;
+                        self.seek_absolute(t);
+                    }
+                }
             },
-            KeyCode::Char(' ') => self.emit(Effect::TogglePause),
+            KeyCode::Char(' ') => self.toggle_play_pause(),
             KeyCode::Char('n') => self.play_next(),
             KeyCode::Char('p') => self.play_prev(),
             KeyCode::Char('0') => self.replay_current(),
-            KeyCode::Right => self.emit(Effect::Seek(5)),
-            KeyCode::Left => self.emit(Effect::Seek(-5)),
+            KeyCode::Right => self.seek_relative(5),
+            KeyCode::Left => self.seek_relative(-5),
             KeyCode::Char('+') | KeyCode::Char('=') => self.adjust_volume(5),
             KeyCode::Char('-') | KeyCode::Char('_') => self.adjust_volume(-5),
             _ => {}

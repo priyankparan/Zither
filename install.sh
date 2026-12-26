@@ -2,7 +2,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-INSTALL_BIN="$HOME/.local/bin/zither"
+PREFIX="${PREFIX:-$HOME/.local}"
+INSTALL_BIN="$PREFIX/bin/zither"
 
 if [[ -f "$ROOT/zither" ]]; then
     BIN_SRC="$ROOT/zither"
@@ -20,36 +21,11 @@ else
     exit 1
 fi
 
-install -Dm755 "$BIN_SRC" "$INSTALL_BIN"
-mkdir -p "$HOME/.local/share/applications"
+mkdir -p "$PREFIX/bin"
+cp "$BIN_SRC" "$INSTALL_BIN"
+chmod 755 "$INSTALL_BIN"
 
-if command -v kitty >/dev/null 2>&1; then
-    cat > "$HOME/.local/share/applications/zither.desktop" <<EOF
-[Desktop Entry]
-Type=Application
-Name=Zither
-Comment=Lightweight terminal YouTube Music player
-Exec=kitty --class zither -e "$INSTALL_BIN"
-Icon=multimedia-player
-Terminal=false
-Categories=AudioVideo;Audio;Music;Player;
-StartupWMClass=zither
-EOF
-else
-    cat > "$HOME/.local/share/applications/zither.desktop" <<EOF
-[Desktop Entry]
-Type=Application
-Name=Zither
-Comment=Lightweight terminal YouTube Music player
-Exec="$INSTALL_BIN"
-Icon=multimedia-player
-Terminal=true
-Categories=AudioVideo;Audio;Music;Player;
-EOF
-fi
-
-echo "Installed zither to $INSTALL_BIN"
-echo "Desktop entry written to $HOME/.local/share/applications/zither.desktop"
+echo "Installed zither command to $INSTALL_BIN"
 
 # Runtime dependency checks
 MISSING=()
@@ -67,11 +43,11 @@ fi
 
 # PATH check
 case ":${PATH}:" in
-    *":$HOME/.local/bin:"*) ;;
+    *":$PREFIX/bin:"*) ;;
     *)
         echo ""
-        echo "Note: $HOME/.local/bin is not in your PATH."
+        echo "Note: $PREFIX/bin is not in your PATH."
         echo "Add this line to ~/.bashrc or ~/.zshrc and restart your terminal:"
-        echo '  export PATH="$HOME/.local/bin:$PATH"'
+        echo "  export PATH=\"$PREFIX/bin:\$PATH\""
         ;;
 esac

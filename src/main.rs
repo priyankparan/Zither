@@ -9,11 +9,13 @@ use ratatui::Terminal;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use zither::app::{App, BgEvent, Effect};
 use zither::cache::{CacheGuard, CacheManager};
-use zither::lyrics::fetch_lyrics;
-use zither::mpris::{MprisCommand, MprisService};
+use zither::discord::DiscordRpc;
+use zither::lyrics::fetch_lyrics_for_track;
+use zither::model::Track;
+use zither::mpris::{loop_status_from_flags, MprisCommand, MprisService};
 use zither::player::MpvController;
 use zither::store::LibraryStore;
 use zither::ui;
@@ -75,12 +77,29 @@ async fn main() {
     cache.clear_all();
 }
 
+#[derive(Clone, Default)]
+struct MprisUpdate {
+    track: Option<Track>,
+    paused: bool,
+    idle: bool,
+    position_s: f64,
+    duration_s: f64,
+    loop_status: &'static str,
+    shuffle: bool,
+    volume: f64,
+}
+
 async fn run_tui(
     cache: CacheManager,
     store: LibraryStore,
     ytm: YTMusicClient,
     initial_query: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // Register signal handlers before entering raw mode so startup signals are caught cleanly.
+    let mut sig_int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let mut sig_term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut sig_hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
@@ -101,13 +120,16 @@ async fn run_tui(
     if let Some(q) = initial_query {
         app.query = q.clone();
         app.start_search(&q);
-    } else if let Some(seed) = store
-        .history()
-        .into_iter()
-        .next()
-        .or_else(|| store.saved().into_iter().next())
-    {
-        app.request_suggestions(&seed.id);
+    } else {
+        app.restore_session();
+        if let Some(seed) = store
+            .history()
+            .into_iter()
+            .next()
+            .or_else(|| store.saved().into_iter().next())
+        {
+            app.request_suggestions(&seed.id);
+        }
     }
 
     if let Err(err) = {
@@ -118,10 +140,36 @@ async fn run_tui(
     } {
         app.status_msg = format!("{err} (browse/search only)");
     } else if !has_bin_in_path("yt-dlp") {
-        app.status_msg = "Missing yt-dlp in PATH — install yt-dlp for audio playback".to_string();
+        app.status_msg =
+            "Missing yt-dlp in PATH — install yt-dlp for audio stream resolution".to_string();
     }
 
+    let mut discord = DiscordRpc::new();
     let mpris = MprisService::start(mpris_tx).await;
+    let (mpris_watch_tx, mut mpris_watch_rx) = watch::channel(MprisUpdate {
+        idle: true,
+        loop_status: "None",
+        volume: 1.0,
+        ..MprisUpdate::default()
+    });
+    let mpris_updater = tokio::spawn(async move {
+        while mpris_watch_rx.changed().await.is_ok() {
+            let snap = mpris_watch_rx.borrow_and_update().clone();
+            mpris
+                .update(
+                    snap.track.as_ref(),
+                    snap.paused,
+                    snap.idle,
+                    snap.position_s,
+                    snap.duration_s,
+                    snap.loop_status,
+                    snap.shuffle,
+                    snap.volume,
+                )
+                .await;
+        }
+        mpris.stop().await;
+    });
 
     // Spawn effect executor loop
     let fx_player = player.clone();
@@ -133,7 +181,7 @@ async fn run_tui(
         let mut active_prefetch_task: Option<tokio::task::JoinHandle<()>> = None;
         while let Some(eff) = eff_rx.recv().await {
             match eff {
-                Effect::Search(query) => {
+                Effect::Search { gen, query } => {
                     let ytm_c = fx_ytm.clone();
                     let tx = fx_bg_tx.clone();
                     tokio::spawn(async move {
@@ -141,6 +189,7 @@ async fn run_tui(
                         if is_url {
                             let res = search_tracks(&query, 25, Some(&ytm_c)).await;
                             let _ = tx.send(BgEvent::SearchFinished {
+                                gen,
                                 query,
                                 result: res,
                                 artists: Vec::new(),
@@ -153,6 +202,7 @@ async fn run_tui(
                                 ytm_c.search_albums(&query, 15),
                             );
                             let _ = tx.send(BgEvent::SearchFinished {
+                                gen,
                                 query,
                                 result: songs,
                                 artists: artists.unwrap_or_default(),
@@ -268,7 +318,13 @@ async fn run_tui(
                 Effect::FetchLyrics(track) => {
                     let tx = fx_bg_tx.clone();
                     tokio::spawn(async move {
-                        let res = fetch_lyrics(&track.artist, &track.title, track.duration).await;
+                        let res = fetch_lyrics_for_track(
+                            &track.id,
+                            &track.artist,
+                            &track.title,
+                            track.duration,
+                        )
+                        .await;
                         let _ = tx.send(BgEvent::LyricsLoaded {
                             track_id: track.id,
                             result: res,
@@ -300,6 +356,10 @@ async fn run_tui(
                 Effect::Seek(secs) => {
                     let p = fx_player.clone();
                     tokio::task::spawn_blocking(move || p.seek(secs));
+                }
+                Effect::SeekAbsolute(pos_s) => {
+                    let p = fx_player.clone();
+                    tokio::task::spawn_blocking(move || p.seek_absolute(pos_s));
                 }
                 Effect::Replay => {
                     let p = fx_player.clone();
@@ -374,6 +434,10 @@ async fn run_tui(
                 MprisCommand::Previous => BgEvent::MprisPrevious,
                 MprisCommand::Stop => BgEvent::MprisStop,
                 MprisCommand::Seek(secs) => BgEvent::MprisSeek(secs),
+                MprisCommand::SetPosition(pos_s) => BgEvent::MprisSetPosition(pos_s),
+                MprisCommand::SetLoopStatus(status) => BgEvent::MprisSetLoopStatus(status),
+                MprisCommand::SetShuffle(shuffle) => BgEvent::MprisSetShuffle(shuffle),
+                MprisCommand::SetVolume(vol) => BgEvent::MprisSetVolume(vol),
             };
             let _ = mpris_bg_tx.send(ev);
         }
@@ -410,10 +474,6 @@ async fn run_tui(
     let mut term_events = EventStream::new();
     let mut render_tick = tokio::time::interval(Duration::from_millis(120));
 
-    let mut sig_int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    let mut sig_term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut sig_hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
-
     loop {
         terminal.draw(|f| ui::render(f, &mut app))?;
 
@@ -423,14 +483,25 @@ async fn run_tui(
             _ = sig_hup.recv() => break,
             _ = render_tick.tick() => {
                 app.tick = app.tick.wrapping_add(1);
+                app.check_sleep_timer();
                 let effective_idle = app.state.idle && (app.current_track.is_none() || app.was_playing);
-                mpris.update(
+                let _ = mpris_watch_tx.send(MprisUpdate {
+                    track: app.current_track.clone(),
+                    paused: app.state.paused,
+                    idle: effective_idle,
+                    position_s: app.state.position,
+                    duration_s: app.state.duration,
+                    loop_status: loop_status_from_flags(app.repeat, app.repeat_one),
+                    shuffle: app.shuffle,
+                    volume: app.state.volume as f64 / 100.0,
+                });
+                discord.update(
                     app.current_track.as_ref(),
                     app.state.paused,
                     effective_idle,
                     app.state.position,
                     app.state.duration,
-                ).await;
+                );
             }
             Some(bg) = bg_rx.recv() => {
                 app.handle_bg_event(bg);
@@ -455,10 +526,13 @@ async fn run_tui(
         }
     }
 
+    app.save_session();
     poll_handle.abort();
     mpris_fwd.abort();
     fx_handle.abort();
-    mpris.stop().await;
+    discord.clear();
+    drop(mpris_watch_tx);
+    let _ = tokio::time::timeout(Duration::from_millis(500), mpris_updater).await;
 
     let stop_player = player.clone();
     let _ = tokio::task::spawn_blocking(move || stop_player.stop()).await;

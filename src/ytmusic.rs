@@ -10,6 +10,7 @@ const YTM_BASE: &str = "https://music.youtube.com/youtubei/v1";
 const YTM_SONGS_SEARCH_PARAMS: &str = "EgWKAQIIAWoMEA4QChADEAQQCRAF";
 const YTM_ARTISTS_SEARCH_PARAMS: &str = "EgWKAQIgAWoMEA4QChADEAQQCRAF";
 const YTM_ALBUMS_SEARCH_PARAMS: &str = "EgWKAQIYAWoMEA4QChADEAQQCRAF";
+const MAX_JSON_DEPTH: usize = 32;
 
 fn innertube_context() -> Value {
     json!({
@@ -90,7 +91,7 @@ impl YTMusicClient {
 
         let mut tracks = Vec::new();
         let mut seen = HashSet::new();
-        collect_renderer_tracks(&resp, &mut tracks, &mut seen, limit);
+        collect_renderer_tracks(&resp, &mut tracks, &mut seen, limit, 0);
         Ok(tracks)
     }
 
@@ -111,7 +112,7 @@ impl YTMusicClient {
 
         let mut items = Vec::new();
         let mut seen = HashSet::new();
-        collect_collection_items(&resp, CollectionKind::Artist, &mut items, &mut seen, limit);
+        collect_collection_items(&resp, CollectionKind::Artist, &mut items, &mut seen, limit, 0);
         Ok(items)
     }
 
@@ -132,7 +133,7 @@ impl YTMusicClient {
 
         let mut items = Vec::new();
         let mut seen = HashSet::new();
-        collect_collection_items(&resp, CollectionKind::Album, &mut items, &mut seen, limit);
+        collect_collection_items(&resp, CollectionKind::Album, &mut items, &mut seen, limit, 0);
         Ok(items)
     }
 
@@ -143,7 +144,7 @@ impl YTMusicClient {
 
         let mut tracks = Vec::new();
         let mut seen = HashSet::new();
-        collect_renderer_tracks(&resp, &mut tracks, &mut seen, limit);
+        collect_renderer_tracks(&resp, &mut tracks, &mut seen, limit, 0);
         Ok(tracks)
     }
 
@@ -163,7 +164,7 @@ impl YTMusicClient {
             )
             .await
         {
-            collect_radio_tracks(&resp, &mut tracks, &mut seen, limit);
+            collect_radio_tracks(&resp, &mut tracks, &mut seen, limit, 0);
         }
 
         if !tracks.is_empty() {
@@ -201,7 +202,7 @@ impl YTMusicClient {
 
         let mut items = Vec::new();
         let mut seen = HashSet::new();
-        collect_renderer_tracks_with_set_id(&resp, &mut items, &mut seen, limit);
+        collect_renderer_tracks_with_set_id(&resp, &mut items, &mut seen, limit, 0);
         Ok(items)
     }
 }
@@ -242,7 +243,7 @@ pub async fn search_tracks(
     client.search_songs(target, limit).await
 }
 
-fn search_via_ytdlp(target: &str, _limit: usize) -> Result<Vec<Track>, String> {
+fn search_via_ytdlp(target: &str, limit: usize) -> Result<Vec<Track>, String> {
     if !target.starts_with("http://") && !target.starts_with("https://") {
         return Err("Generic YouTube search is disabled; use YouTube Music API".to_string());
     }
@@ -276,7 +277,9 @@ fn search_via_ytdlp(target: &str, _limit: usize) -> Result<Vec<Track>, String> {
         return Err(msg.to_string());
     }
 
-    parse_ytdlp_json_str(&stdout)
+    let mut tracks = parse_ytdlp_json_str(&stdout)?;
+    tracks.truncate(limit);
+    Ok(tracks)
 }
 
 pub fn parse_ytdlp_json_str(raw: &str) -> Result<Vec<Track>, String> {
@@ -401,10 +404,11 @@ pub fn parse_innertube_responsive_item(item: &Value) -> Option<(Track, Option<St
                 .is_some();
             if let Some(parsed_dur) = parse_duration_text(text) {
                 duration = Some(parsed_dur);
-            } else if has_browse || artists.is_empty() {
-                if !text.ends_with("views") && !text.ends_with("plays") {
-                    artists.push(text.to_string());
-                }
+            } else if (has_browse || artists.is_empty())
+                && !text.ends_with("views")
+                && !text.ends_with("plays")
+            {
+                artists.push(text.to_string());
             }
         }
     }
@@ -489,8 +493,9 @@ fn collect_radio_tracks(
     out: &mut Vec<Track>,
     seen: &mut HashSet<String>,
     limit: usize,
+    depth: usize,
 ) {
-    if out.len() >= limit {
+    if depth >= MAX_JSON_DEPTH || out.len() >= limit {
         return;
     }
     match node {
@@ -506,7 +511,7 @@ fn collect_radio_tracks(
                 }
             }
             for v in map.values() {
-                collect_radio_tracks(v, out, seen, limit);
+                collect_radio_tracks(v, out, seen, limit, depth + 1);
                 if out.len() >= limit {
                     return;
                 }
@@ -514,7 +519,7 @@ fn collect_radio_tracks(
         }
         Value::Array(arr) => {
             for v in arr {
-                collect_radio_tracks(v, out, seen, limit);
+                collect_radio_tracks(v, out, seen, limit, depth + 1);
                 if out.len() >= limit {
                     return;
                 }
@@ -529,8 +534,9 @@ fn collect_renderer_tracks(
     out: &mut Vec<Track>,
     seen: &mut HashSet<String>,
     limit: usize,
+    depth: usize,
 ) {
-    if out.len() >= limit {
+    if depth >= MAX_JSON_DEPTH || out.len() >= limit {
         return;
     }
     match node {
@@ -546,7 +552,7 @@ fn collect_renderer_tracks(
                 }
             }
             for v in map.values() {
-                collect_renderer_tracks(v, out, seen, limit);
+                collect_renderer_tracks(v, out, seen, limit, depth + 1);
                 if out.len() >= limit {
                     return;
                 }
@@ -554,7 +560,7 @@ fn collect_renderer_tracks(
         }
         Value::Array(arr) => {
             for v in arr {
-                collect_renderer_tracks(v, out, seen, limit);
+                collect_renderer_tracks(v, out, seen, limit, depth + 1);
                 if out.len() >= limit {
                     return;
                 }
@@ -569,8 +575,9 @@ fn collect_renderer_tracks_with_set_id(
     out: &mut Vec<(Track, Option<String>)>,
     seen: &mut HashSet<String>,
     limit: usize,
+    depth: usize,
 ) {
-    if out.len() >= limit {
+    if depth >= MAX_JSON_DEPTH || out.len() >= limit {
         return;
     }
     match node {
@@ -586,7 +593,7 @@ fn collect_renderer_tracks_with_set_id(
                 }
             }
             for v in map.values() {
-                collect_renderer_tracks_with_set_id(v, out, seen, limit);
+                collect_renderer_tracks_with_set_id(v, out, seen, limit, depth + 1);
                 if out.len() >= limit {
                     return;
                 }
@@ -594,7 +601,7 @@ fn collect_renderer_tracks_with_set_id(
         }
         Value::Array(arr) => {
             for v in arr {
-                collect_renderer_tracks_with_set_id(v, out, seen, limit);
+                collect_renderer_tracks_with_set_id(v, out, seen, limit, depth + 1);
                 if out.len() >= limit {
                     return;
                 }
@@ -610,8 +617,9 @@ fn collect_collection_items(
     out: &mut Vec<CollectionItem>,
     seen: &mut HashSet<String>,
     limit: usize,
+    depth: usize,
 ) {
-    if out.len() >= limit {
+    if depth >= MAX_JSON_DEPTH || out.len() >= limit {
         return;
     }
     match node {
@@ -648,7 +656,7 @@ fn collect_collection_items(
                 }
             }
             for v in map.values() {
-                collect_collection_items(v, kind, out, seen, limit);
+                collect_collection_items(v, kind, out, seen, limit, depth + 1);
                 if out.len() >= limit {
                     return;
                 }
@@ -656,7 +664,7 @@ fn collect_collection_items(
         }
         Value::Array(arr) => {
             for v in arr {
-                collect_collection_items(v, kind, out, seen, limit);
+                collect_collection_items(v, kind, out, seen, limit, depth + 1);
                 if out.len() >= limit {
                     return;
                 }

@@ -290,7 +290,7 @@ fn test_searchable_query_history_modal_and_inline_recall() {
 
     let mut searched_q = None;
     while let Ok(eff) = rx.try_recv() {
-        if let Effect::Search(q) = eff {
+        if let Effect::Search { query: q, .. } = eff {
             searched_q = Some(q);
         }
     }
@@ -298,6 +298,7 @@ fn test_searchable_query_history_modal_and_inline_recall() {
 
     // Delete item with Ctrl+D in history modal
     app.handle_bg_event(BgEvent::SearchFinished {
+        gen: app.search_gen,
         query: "synthwave night".to_string(),
         result: Ok(vec![]),
         artists: Vec::new(),
@@ -359,6 +360,7 @@ fn test_search_artists_and_albums_tabs_and_browse() {
     let mut app = App::new(store, tx);
 
     app.handle_bg_event(BgEvent::SearchFinished {
+        gen: app.search_gen,
         query: "linkin park".to_string(),
         result: Ok(vec![Track::new("t1", "Numb", "Linkin Park", "u", Some(187))]),
         artists: vec![zither::model::CollectionItem {
@@ -579,6 +581,7 @@ fn test_track_queue_enqueue_reorder_remove_and_render() {
 
     // SearchFinished replaces app.tracks without wiping app.queue
     app.handle_bg_event(BgEvent::SearchFinished {
+        gen: app.search_gen,
         query: "ambient".to_string(),
         result: Ok(vec![t4.clone()]),
         artists: Vec::new(),
