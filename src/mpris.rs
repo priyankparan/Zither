@@ -325,6 +325,9 @@ fn build_metadata_map(snap: &MprisSnapshot) -> HashMap<String, OwnedValue> {
     if let Ok(v) = OwnedValue::try_from(Value::from(vec![track.artist.clone()])) {
         map.insert("xesam:artist".to_string(), v);
     }
+    if let Ok(v) = OwnedValue::try_from(Value::from(track.title.clone())) {
+        map.insert("xesam:album".to_string(), v);
+    }
     if !track.id.is_empty() {
         let art_url = format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", track.id);
         if let Ok(v) = OwnedValue::try_from(Value::from(art_url)) {
