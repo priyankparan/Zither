@@ -18,18 +18,6 @@ pub enum View {
     Lyrics,
 }
 
-impl View {
-    pub fn as_upper(self) -> &'static str {
-        match self {
-            View::Home => "HOME",
-            View::Tracks => "TRACKS",
-            View::Playlists => "PLAYLISTS",
-            View::Queue => "QUEUE",
-            View::Lyrics => "LYRICS",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchTab {
     Songs,
@@ -61,23 +49,6 @@ pub enum SleepTimerMode {
     EndOfTrack,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HomeRowKind {
-    Header,
-    Playlist,
-    Track,
-}
-
-#[derive(Debug, Clone)]
-pub struct HomeRow {
-    pub kind: HomeRowKind,
-    pub label: String,
-    pub section: &'static str,
-    pub playlist_name: String,
-    pub playlist_count: usize,
-    pub track: Option<Track>,
-}
-
 /// Side-effect commands emitted synchronously by `App` and executed asynchronously by the runtime loop.
 #[derive(Debug, Clone)]
 pub enum Effect {
@@ -102,7 +73,6 @@ pub enum Effect {
         seed_id: String,
         auto_play: bool,
     },
-    FetchSuggestions(String),
     FetchLyrics(Track),
     TogglePause,
     Stop,
@@ -141,7 +111,6 @@ pub enum BgEvent {
     },
     VolumeUpdated {
         volume: u8,
-        muted: Option<bool>,
     },
     MuteUpdated(bool),
     PlaybackTick(PlaybackState),
@@ -159,10 +128,6 @@ pub enum BgEvent {
         auto_play: bool,
         result: Result<Vec<Track>, String>,
     },
-    SuggestionsLoaded {
-        seed_id: String,
-        result: Result<Vec<Track>, String>,
-    },
     LyricsLoaded {
         track_id: String,
         result: Result<LyricsData, String>,
@@ -177,12 +142,8 @@ pub struct App {
     pub artists: Vec<CollectionItem>,
     pub albums: Vec<CollectionItem>,
     pub search_tab: SearchTab,
-    pub suggestions: Vec<Track>,
-    pub suggestions_loading: bool,
-    pub suggestions_seed_id: Option<String>,
     pub queue: Vec<Track>,
     pub queue_idx: usize,
-    pub queue_scroll: usize,
     pub selected: usize,
     pub scroll: usize,
     pub current_index: Option<usize>,
@@ -198,9 +159,6 @@ pub struct App {
     pub device_idx: usize,
     pub sort_col: crate::model::SortColumn,
     pub sort_order: crate::model::SortOrder,
-    pub ctx_open: bool,
-    pub ctx_idx: usize,
-    pub ctx_track: Option<Track>,
     pub radio: bool,
     pub radio_loading: bool,
     pub normalize: bool,
@@ -245,7 +203,6 @@ pub struct App {
     pub volume_mode: bool,
     pub show_help: bool,
     pub help_scroll: usize,
-    pub help_btn_bounds: Option<Rect>,
     pub logo_btn_bounds: Option<Rect>,
     pub online_btn_bounds: Option<Rect>,
     pub quality_btn_bounds: Option<Rect>,
@@ -256,16 +213,13 @@ pub struct App {
     pub np_title_bounds: Option<Rect>,
     pub vol_btn_bounds: Option<Rect>,
     pub viz_btn_bounds: Option<Rect>,
-    pub list_bounds: Option<Rect>,
     pub progress_bounds: Option<Rect>,
     pub play_btn_bounds: Option<Rect>,
     pub prev_btn_bounds: Option<Rect>,
-    pub replay_btn_bounds: Option<Rect>,
     pub next_btn_bounds: Option<Rect>,
     pub repeat_btn_bounds: Option<Rect>,
     pub shuffle_btn_bounds: Option<Rect>,
     pub playlist_list_bounds: Option<Rect>,
-    pub playlist_tracks_bounds: Option<Rect>,
     pub filter_mode: bool,
     pub list_filter: String,
 
@@ -297,12 +251,8 @@ impl App {
             artists: Vec::new(),
             albums: Vec::new(),
             search_tab: SearchTab::Songs,
-            suggestions: Vec::new(),
-            suggestions_loading: false,
-            suggestions_seed_id: None,
             queue: Vec::new(),
             queue_idx: 0,
-            queue_scroll: 0,
             selected: 1,
             scroll: 0,
             current_index: None,
@@ -318,9 +268,6 @@ impl App {
             device_idx: 0,
             sort_col: crate::model::SortColumn::Index,
             sort_order: crate::model::SortOrder::Asc,
-            ctx_open: false,
-            ctx_idx: 0,
-            ctx_track: None,
             radio: settings.radio,
             radio_loading: false,
             normalize: settings.normalize,
@@ -360,7 +307,6 @@ impl App {
             volume_mode: false,
             show_help: false,
             help_scroll: 0,
-            help_btn_bounds: None,
             logo_btn_bounds: None,
             online_btn_bounds: None,
             quality_btn_bounds: None,
@@ -371,16 +317,13 @@ impl App {
             np_title_bounds: None,
             vol_btn_bounds: None,
             viz_btn_bounds: None,
-            list_bounds: None,
             progress_bounds: None,
             play_btn_bounds: None,
             prev_btn_bounds: None,
-            replay_btn_bounds: None,
             next_btn_bounds: None,
             repeat_btn_bounds: None,
             shuffle_btn_bounds: None,
             playlist_list_bounds: None,
-            playlist_tracks_bounds: None,
             filter_mode: false,
             list_filter: String::new(),
             searching: false,
@@ -661,117 +604,6 @@ impl App {
         let _ = self.effect_tx.send(eff);
     }
 
-    pub fn home_rows(&self) -> Vec<HomeRow> {
-        let mut rows = Vec::new();
-        if !self.suggestions.is_empty() {
-            rows.push(HomeRow {
-                kind: HomeRowKind::Header,
-                label: "Suggestions".to_string(),
-                section: "suggestions",
-                playlist_name: String::new(),
-                playlist_count: 0,
-                track: None,
-            });
-            for t in self.suggestions.iter().take(12) {
-                rows.push(HomeRow {
-                    kind: HomeRowKind::Track,
-                    label: t.title.clone(),
-                    section: "suggestions",
-                    playlist_name: String::new(),
-                    playlist_count: 0,
-                    track: Some(t.clone()),
-                });
-            }
-        }
-        let playlists = self.store.playlists();
-        if !playlists.is_empty() {
-            rows.push(HomeRow {
-                kind: HomeRowKind::Header,
-                label: "Playlists".to_string(),
-                section: "playlists",
-                playlist_name: String::new(),
-                playlist_count: 0,
-                track: None,
-            });
-            for pl in playlists {
-                rows.push(HomeRow {
-                    kind: HomeRowKind::Playlist,
-                    label: pl.name.clone(),
-                    section: "playlists",
-                    playlist_name: pl.name,
-                    playlist_count: pl.tracks.len(),
-                    track: None,
-                });
-            }
-        }
-        let saved = self.store.saved();
-        if !saved.is_empty() {
-            rows.push(HomeRow {
-                kind: HomeRowKind::Header,
-                label: "Saved Tracks".to_string(),
-                section: "saved",
-                playlist_name: String::new(),
-                playlist_count: 0,
-                track: None,
-            });
-            for t in saved.into_iter().take(10) {
-                rows.push(HomeRow {
-                    kind: HomeRowKind::Track,
-                    label: t.title.clone(),
-                    section: "saved",
-                    playlist_name: String::new(),
-                    playlist_count: 0,
-                    track: Some(t),
-                });
-            }
-        }
-        let history = self.store.history();
-        if !history.is_empty() {
-            rows.push(HomeRow {
-                kind: HomeRowKind::Header,
-                label: "Recently Played".to_string(),
-                section: "history",
-                playlist_name: String::new(),
-                playlist_count: 0,
-                track: None,
-            });
-            for t in history.into_iter().take(10) {
-                rows.push(HomeRow {
-                    kind: HomeRowKind::Track,
-                    label: t.title.clone(),
-                    section: "history",
-                    playlist_name: String::new(),
-                    playlist_count: 0,
-                    track: Some(t),
-                });
-            }
-        }
-        rows
-    }
-
-    pub fn snap_home_selection(&mut self, rows: &[HomeRow]) {
-        if rows.is_empty() {
-            self.selected = 0;
-            return;
-        }
-        self.selected = self.selected.min(rows.len() - 1);
-        if rows[self.selected].kind != HomeRowKind::Header {
-            return;
-        }
-        for i in (0..self.selected).rev() {
-            if rows[i].kind != HomeRowKind::Header {
-                self.selected = i;
-                return;
-            }
-        }
-        for (i, row) in rows.iter().enumerate().skip(self.selected + 1) {
-            if row.kind != HomeRowKind::Header {
-                self.selected = i;
-                return;
-            }
-        }
-    }
-
     pub fn start_search(&mut self, query: &str) {
         let q = query.trim().to_string();
         self.input_mode = false;
@@ -827,21 +659,6 @@ impl App {
                 auto_play: false,
             });
         }
-        self.request_suggestions(&track.id);
-    }
-
-    pub fn request_suggestions(&mut self, seed_id: &str) {
-        if self.offline_mode {
-            return;
-        }
-        if self.suggestions_seed_id.as_deref() == Some(seed_id)
-            && (self.suggestions_loading || !self.suggestions.is_empty())
-        {
-            return;
-        }
-        self.suggestions_seed_id = Some(seed_id.to_string());
-        self.suggestions_loading = true;
-        self.emit(Effect::FetchSuggestions(seed_id.to_string()));
     }
 
     pub fn request_lyrics(&mut self, track: &Track) {
@@ -915,28 +732,6 @@ impl App {
             self.sort_col = col;
             self.sort_order = crate::model::SortOrder::Asc;
         }
-        let asc = self.sort_order == crate::model::SortOrder::Asc;
-        match self.sort_col {
-            crate::model::SortColumn::Index => {}
-            crate::model::SortColumn::Title => {
-                self.tracks.sort_by(|a, b| {
-                    let cmp = a.title.to_lowercase().cmp(&b.title.to_lowercase());
-                    if asc { cmp } else { cmp.reverse() }
-                });
-            }
-            crate::model::SortColumn::Artist => {
-                self.tracks.sort_by(|a, b| {
-                    let cmp = a.artist.to_lowercase().cmp(&b.artist.to_lowercase());
-                    if asc { cmp } else { cmp.reverse() }
-                });
-            }
-            crate::model::SortColumn::Time => {
-                self.tracks.sort_by(|a, b| {
-                    let cmp = a.duration.unwrap_or(0).cmp(&b.duration.unwrap_or(0));
-                    if asc { cmp } else { cmp.reverse() }
-                });
-            }
-        }
     }
 
     pub fn replay_current(&mut self) {
@@ -989,7 +784,6 @@ impl App {
             if self.active_playlist_name.is_some() {
                 self.queue = self.tracks.clone();
                 self.queue_idx = idx;
-                self.queue_scroll = 0;
                 self.play_index(idx);
             } else {
                 // Playing from search results: queue only the chosen track so
@@ -997,7 +791,6 @@ impl App {
                 // stepping through the remaining search results.
                 self.queue = vec![track];
                 self.queue_idx = 0;
-                self.queue_scroll = 0;
                 self.play_index(0);
             }
         }
@@ -1006,29 +799,82 @@ impl App {
     /// Caps `self.queue` at `MAX_QUEUE_LEN`, preferring to drop oldest played items before `current_index`.
     /// Returns the number of items removed from the front of the queue.
     pub fn trim_queue(&mut self) -> usize {
+        self.trim_queue_protecting(None).0
+    }
+
+    /// Caps `self.queue` at `MAX_QUEUE_LEN`, preferring to drop oldest played items before `current_index`.
+    /// When `protect_idx` is provided and would be dropped by tail truncation, removes excess items
+    /// after `protect_idx` first and then before `protect_idx` (keeping index `0` if it is `current_index`).
+    /// Returns `(dropped_from_front, updated_protect_idx)`.
+    pub fn trim_queue_protecting(&mut self, protect_idx: Option<usize>) -> (usize, Option<usize>) {
         if self.queue.len() <= MAX_QUEUE_LEN {
-            return 0;
+            return (0, protect_idx.filter(|&p| p < self.queue.len()));
         }
         let overflow = self.queue.len() - MAX_QUEUE_LEN;
         let drop_front = match self.current_index {
             Some(cur) => overflow.min(cur),
             None => overflow,
         };
+        let mut protect = protect_idx;
         if drop_front > 0 {
             self.queue.drain(0..drop_front);
             self.current_index = self.current_index.map(|c| c.saturating_sub(drop_front));
             self.queue_idx = self.queue_idx.saturating_sub(drop_front);
-            self.queue_scroll = self.queue_scroll.saturating_sub(drop_front);
             self.pending_next_idx = self.pending_next_idx.and_then(|p| p.checked_sub(drop_front));
+            protect = protect.and_then(|p| p.checked_sub(drop_front));
         }
         if self.queue.len() > MAX_QUEUE_LEN {
-            self.queue.truncate(MAX_QUEUE_LEN);
-            let max_idx = self.queue.len().saturating_sub(1);
-            self.queue_idx = self.queue_idx.min(max_idx);
-            self.current_index = self.current_index.map(|c| c.min(max_idx));
-            self.pending_next_idx = self.pending_next_idx.filter(|&p| p < self.queue.len());
+            let tail_overflow = self.queue.len() - MAX_QUEUE_LEN;
+            if let Some(p) = protect.filter(|&p| p >= MAX_QUEUE_LEN && p < self.queue.len()) {
+                let after = self.queue.len() - (p + 1);
+                let drop_after = tail_overflow.min(after);
+                if drop_after > 0 {
+                    let keep_end = self.queue.len() - drop_after;
+                    self.queue.truncate(keep_end);
+                }
+                let rem = self.queue.len().saturating_sub(MAX_QUEUE_LEN);
+                if rem > 0 {
+                    let min_start = if self.current_index == Some(0) { 1 } else { 0 };
+                    let drain_start = p.saturating_sub(rem).max(min_start);
+                    let drain_end = (drain_start + rem).min(p);
+                    let drained = drain_end.saturating_sub(drain_start);
+                    if drained > 0 {
+                        self.queue.drain(drain_start..drain_end);
+                        let shift = |idx: usize| -> Option<usize> {
+                            if idx < drain_start {
+                                Some(idx)
+                            } else if idx >= drain_end {
+                                Some(idx - drained)
+                            } else {
+                                None
+                            }
+                        };
+                        let max_idx = self.queue.len().saturating_sub(1);
+                        self.current_index = self.current_index.and_then(shift);
+                        self.queue_idx = shift(self.queue_idx).unwrap_or(drain_start.min(max_idx));
+                        self.pending_next_idx = self.pending_next_idx.and_then(shift);
+                        protect = Some(p - drained);
+                    }
+                }
+                if self.queue.len() > MAX_QUEUE_LEN {
+                    self.queue.truncate(MAX_QUEUE_LEN);
+                    let max_idx = self.queue.len().saturating_sub(1);
+                    self.queue_idx = self.queue_idx.min(max_idx);
+                    self.current_index = self.current_index.map(|c| c.min(max_idx));
+                    self.pending_next_idx =
+                        self.pending_next_idx.filter(|&x| x < self.queue.len());
+                    protect = protect.filter(|&x| x < self.queue.len());
+                }
+            } else {
+                self.queue.truncate(MAX_QUEUE_LEN);
+                let max_idx = self.queue.len().saturating_sub(1);
+                self.queue_idx = self.queue_idx.min(max_idx);
+                self.current_index = self.current_index.map(|c| c.min(max_idx));
+                self.pending_next_idx = self.pending_next_idx.filter(|&p| p < self.queue.len());
+                protect = protect.filter(|&p| p < self.queue.len());
+            }
         }
-        drop_front
+        (drop_front, protect)
     }
 
     pub fn play_from_home(&mut self, track: Track) {
@@ -1038,11 +884,11 @@ impl App {
             self.play_track(track, Some(pos));
         } else {
             self.queue.push(track.clone());
-            let mut pos = self.queue.len() - 1;
-            let dropped = self.trim_queue();
-            pos = pos.saturating_sub(dropped).min(self.queue.len().saturating_sub(1));
-            self.queue_idx = pos;
-            self.play_track(track, Some(pos));
+            let pos = self.queue.len() - 1;
+            let (_dropped, new_pos) = self.trim_queue_protecting(Some(pos));
+            let final_pos = new_pos.unwrap_or_else(|| self.queue.len().saturating_sub(1));
+            self.queue_idx = final_pos;
+            self.play_track(track, Some(final_pos));
         }
     }
 
@@ -1054,14 +900,22 @@ impl App {
             };
             let title = track.title.clone();
             self.queue.insert(insert_at, track);
-            self.trim_queue();
-            self.status_msg = format!("Playing next: {title}");
+            let (_dropped, new_pos) = self.trim_queue_protecting(Some(insert_at));
+            self.status_msg = if new_pos.is_some() {
+                format!("Playing next: {title}")
+            } else {
+                format!("Queue full ({MAX_QUEUE_LEN}) — dropped: {title}")
+            };
         } else {
             let title = track.title.clone();
             self.queue.push(track);
-            self.trim_queue();
-            let count = self.queue.len();
-            self.status_msg = format!("Queued: {title} (#{count})");
+            let inserted = self.queue.len() - 1;
+            let (_dropped, new_pos) = self.trim_queue_protecting(Some(inserted));
+            self.status_msg = if let Some(pos) = new_pos {
+                format!("Queued: {title} (#{})", pos + 1)
+            } else {
+                format!("Queue full ({MAX_QUEUE_LEN}) — dropped: {title}")
+            };
         }
     }
 
@@ -1111,7 +965,6 @@ impl App {
         }
         if self.queue.is_empty() {
             self.queue_idx = 0;
-            self.queue_scroll = 0;
         } else {
             self.queue_idx = idx.min(self.queue.len() - 1);
         }
@@ -1134,7 +987,6 @@ impl App {
                 let n = self.queue.len();
                 self.queue.clear();
                 self.queue_idx = 0;
-                self.queue_scroll = 0;
                 self.pending_next_idx = None;
                 n
             }
@@ -1278,7 +1130,6 @@ impl App {
             track_index.min(self.tracks.len() - 1)
         };
         self.queue_idx = self.selected;
-        self.queue_scroll = 0;
         self.scroll = 0;
         if !pl.tracks.is_empty() {
             let idx = track_index.min(pl.tracks.len() - 1);
@@ -1294,11 +1145,7 @@ impl App {
         match self.view {
             View::Tracks => self.tracks.get(self.selected).cloned(),
             View::Queue => self.queue.get(self.queue_idx).cloned(),
-            View::Lyrics => self.current_track.clone(),
-            View::Home => {
-                let rows = self.home_rows();
-                rows.get(self.selected).and_then(|r| r.track.clone())
-            }
+            View::Home | View::Lyrics => self.current_track.clone(),
             View::Playlists => {
                 let pl = self.current_playlist()?;
                 pl.tracks.get(self.playlist_track_idx).cloned()
@@ -1480,11 +1327,8 @@ impl App {
                     self.consecutive_errors = errs;
                 }
             }
-            BgEvent::VolumeUpdated { volume, muted } => {
+            BgEvent::VolumeUpdated { volume } => {
                 self.state.volume = volume;
-                if let Some(m) = muted {
-                    self.state.muted = m;
-                }
             }
             BgEvent::MuteUpdated(muted) => {
                 self.state.muted = muted;
@@ -1641,15 +1485,6 @@ impl App {
                     }
                 }
             }
-            BgEvent::SuggestionsLoaded { seed_id, result } => {
-                if self.suggestions_seed_id.as_deref() == Some(&seed_id) {
-                    self.suggestions_loading = false;
-                    if let Ok(mut items) = result {
-                        items.retain(|t| t.id != seed_id);
-                        self.suggestions = items;
-                    }
-                }
-            }
             BgEvent::LyricsLoaded { track_id, result } => {
                 if self.lyrics_track_id.as_deref() == Some(&track_id) {
                     self.lyrics_loading = false;
@@ -1721,87 +1556,75 @@ impl App {
             return true;
         }
         match mouse.kind {
-            MouseEventKind::ScrollDown => {
-                if self.show_help {
-                    self.help_scroll = self.help_scroll.saturating_add(2);
-                } else {
-                    match self.view {
-                        View::Home => {
-                            let max_idx = Self::home_nav_targets().len().saturating_sub(1);
-                            self.home_nav_idx = (self.home_nav_idx + 1).min(max_idx);
-                        }
-                        View::Tracks => match self.search_tab {
-                            SearchTab::Songs => {
-                                self.selected = self.navigate_visible_row(self.selected, 1, self.tracks.len());
-                            }
-                            SearchTab::Artists if !self.artists.is_empty() => {
-                                self.selected = (self.selected + 1).min(self.artists.len() - 1);
-                            }
-                            SearchTab::Albums if !self.albums.is_empty() => {
-                                self.selected = (self.selected + 1).min(self.albums.len() - 1);
-                            }
-                            _ => {}
-                        },
-                        View::Queue => {
-                            if !self.queue.is_empty() {
-                                self.queue_idx =
-                                    self.navigate_visible_row(self.queue_idx, 1, self.queue.len());
-                            }
-                        }
-                        View::Playlists => {
-                            let playlists = self.store.playlists();
-                            if !playlists.is_empty() {
-                                if self.playlist_focus == PlaylistFocus::List {
-                                    self.playlist_idx = (self.playlist_idx + 1).min(playlists.len() - 1);
-                                    self.playlist_track_idx = 0;
-                                } else if let Some(pl) = self.current_playlist() {
-                                    if !pl.tracks.is_empty() {
-                                        self.playlist_track_idx = self.navigate_visible_row(
-                                            self.playlist_track_idx,
-                                            1,
-                                            pl.tracks.len(),
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        View::Lyrics => self.scroll_lyrics(1),
+            MouseEventKind::ScrollDown => match self.view {
+                View::Home => {
+                    let max_idx = Self::home_nav_targets().len().saturating_sub(1);
+                    self.home_nav_idx = (self.home_nav_idx + 1).min(max_idx);
+                }
+                View::Tracks => match self.search_tab {
+                    SearchTab::Songs => {
+                        self.selected = self.navigate_visible_row(self.selected, 1, self.tracks.len());
+                    }
+                    SearchTab::Artists if !self.artists.is_empty() => {
+                        self.selected = (self.selected + 1).min(self.artists.len() - 1);
+                    }
+                    SearchTab::Albums if !self.albums.is_empty() => {
+                        self.selected = (self.selected + 1).min(self.albums.len() - 1);
+                    }
+                    _ => {}
+                },
+                View::Queue => {
+                    if !self.queue.is_empty() {
+                        self.queue_idx =
+                            self.navigate_visible_row(self.queue_idx, 1, self.queue.len());
                     }
                 }
-            }
-            MouseEventKind::ScrollUp => {
-                if self.show_help {
-                    self.help_scroll = self.help_scroll.saturating_sub(2);
-                } else {
-                    match self.view {
-                        View::Home => {
-                            self.home_nav_idx = self.home_nav_idx.saturating_sub(1);
-                        }
-                        View::Tracks => match self.search_tab {
-                            SearchTab::Songs => {
-                                self.selected = self.navigate_visible_row(self.selected, -1, self.tracks.len());
-                            }
-                            SearchTab::Artists | SearchTab::Albums => {
-                                self.selected = self.selected.saturating_sub(1);
-                            }
-                        },
-                        View::Queue => {
-                            self.queue_idx = self.navigate_visible_row(self.queue_idx, -1, self.queue.len());
-                        }
-                        View::Playlists => {
-                            if self.playlist_focus == PlaylistFocus::List {
-                                self.playlist_idx = self.playlist_idx.saturating_sub(1);
-                                self.playlist_track_idx = 0;
-                            } else {
-                                let len = self.current_playlist().map(|p| p.tracks.len()).unwrap_or(0);
-                                self.playlist_track_idx =
-                                    self.navigate_visible_row(self.playlist_track_idx, -1, len);
+                View::Playlists => {
+                    let playlists = self.store.playlists();
+                    if !playlists.is_empty() {
+                        if self.playlist_focus == PlaylistFocus::List {
+                            self.playlist_idx = (self.playlist_idx + 1).min(playlists.len() - 1);
+                            self.playlist_track_idx = 0;
+                        } else if let Some(pl) = self.current_playlist() {
+                            if !pl.tracks.is_empty() {
+                                self.playlist_track_idx = self.navigate_visible_row(
+                                    self.playlist_track_idx,
+                                    1,
+                                    pl.tracks.len(),
+                                );
                             }
                         }
-                        View::Lyrics => self.scroll_lyrics(-1),
                     }
                 }
-            }
+                View::Lyrics => self.scroll_lyrics(1),
+            },
+            MouseEventKind::ScrollUp => match self.view {
+                View::Home => {
+                    self.home_nav_idx = self.home_nav_idx.saturating_sub(1);
+                }
+                View::Tracks => match self.search_tab {
+                    SearchTab::Songs => {
+                        self.selected = self.navigate_visible_row(self.selected, -1, self.tracks.len());
+                    }
+                    SearchTab::Artists | SearchTab::Albums => {
+                        self.selected = self.selected.saturating_sub(1);
+                    }
+                },
+                View::Queue => {
+                    self.queue_idx = self.navigate_visible_row(self.queue_idx, -1, self.queue.len());
+                }
+                View::Playlists => {
+                    if self.playlist_focus == PlaylistFocus::List {
+                        self.playlist_idx = self.playlist_idx.saturating_sub(1);
+                        self.playlist_track_idx = 0;
+                    } else {
+                        let len = self.current_playlist().map(|p| p.tracks.len()).unwrap_or(0);
+                        self.playlist_track_idx =
+                            self.navigate_visible_row(self.playlist_track_idx, -1, len);
+                    }
+                }
+                View::Lyrics => self.scroll_lyrics(-1),
+            },
             MouseEventKind::Down(MouseButton::Left) => {
                 if let Some(b) = self.logo_btn_bounds {
                     if mouse.row == b.y && mouse.column >= b.x && mouse.column < b.x.saturating_add(b.width) {
@@ -1885,25 +1708,9 @@ impl App {
                         return true;
                     }
                 }
-                if let Some(bounds) = self.help_btn_bounds {
-                    if mouse.row == bounds.y
-                        && mouse.column >= bounds.x
-                        && mouse.column < bounds.x.saturating_add(bounds.width)
-                    {
-                        self.help_scroll = 0;
-                        self.show_help = true;
-                        return true;
-                    }
-                }
                 if let Some(b) = self.prev_btn_bounds {
                     if mouse.row == b.y && mouse.column >= b.x && mouse.column < b.x.saturating_add(b.width) {
                         self.play_prev();
-                        return true;
-                    }
-                }
-                if let Some(b) = self.replay_btn_bounds {
-                    if mouse.row == b.y && mouse.column >= b.x && mouse.column < b.x.saturating_add(b.width) {
-                        self.replay_current();
                         return true;
                     }
                 }
@@ -2345,7 +2152,7 @@ impl App {
                     if let Some(target) = self.add_target.take() {
                         if self.add_picker_idx < playlists.len() {
                             let pl = &playlists[self.add_picker_idx];
-                            let (added, _rid) = self.store.add_to_playlist(&pl.name, target.clone());
+                            let added = self.store.add_to_playlist(&pl.name, target.clone());
                             self.status_msg = if added {
                                 format!("Added to {}: {}", pl.name, target.title)
                             } else {
@@ -2484,7 +2291,6 @@ impl App {
                     self.queue_idx = self.queue_idx.min(self.queue.len() - 1);
                 } else {
                     self.queue_idx = 0;
-                    self.queue_scroll = 0;
                 }
             }
             KeyCode::Char('t') => {
@@ -2589,7 +2395,7 @@ impl App {
                         && self.playlist_track_idx < pl.tracks.len()
                     {
                         let removed_t = &pl.tracks[self.playlist_track_idx];
-                        let (removed, rid) =
+                        let removed =
                             self.store.remove_from_playlist(&pl.name, &removed_t.id);
                         if removed {
                             let remaining_len = pl.tracks.len().saturating_sub(1);
@@ -2600,11 +2406,10 @@ impl App {
                             };
                             self.status_msg =
                                 format!("Removed from {}: {}", pl.name, removed_t.title);
-                            let _ = rid;
                         }
                     } else if self.playlist_focus == PlaylistFocus::List {
                         let name = pl.name;
-                        if let Some(_remote_opt) = self.store.delete_playlist(&name) {
+                        if self.store.delete_playlist(&name) {
                             if self.active_playlist_name.as_deref() == Some(&name) {
                                 self.active_playlist_name = None;
                             }
@@ -2633,10 +2438,6 @@ impl App {
                         if saved { "Saved" } else { "Removed" },
                         target.title
                     );
-                    if self.view == View::Home {
-                        let rows = self.home_rows();
-                        self.snap_home_selection(&rows);
-                    }
                 }
             }
             KeyCode::Down
@@ -2884,5 +2685,256 @@ impl App {
             };
             self.status_msg = format!("Removed query: {removed}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::MouseEvent;
+    use tempfile::TempDir;
+
+    fn make_app() -> (TempDir, App, mpsc::UnboundedReceiver<Effect>) {
+        let dir = TempDir::new().unwrap();
+        let store = LibraryStore::new(Some(dir.path().to_path_buf()));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let app = App::new(store, tx);
+        (dir, app, rx)
+    }
+
+    fn make_track(id: &str) -> Track {
+        Track::new(id, format!("Title {id}"), "Artist", format!("https://youtu.be/{id}"), Some(180))
+    }
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::empty(),
+        }
+    }
+
+    #[test]
+    fn trim_queue_noop_within_limit() {
+        let (_dir, mut app, _rx) = make_app();
+        app.queue = (0..MAX_QUEUE_LEN).map(|i| make_track(&i.to_string())).collect();
+        app.current_index = Some(10);
+        app.queue_idx = 20;
+        app.pending_next_idx = Some(15);
+
+        let dropped = app.trim_queue();
+        assert_eq!(dropped, 0);
+        assert_eq!(app.queue.len(), MAX_QUEUE_LEN);
+        assert_eq!(app.current_index, Some(10));
+        assert_eq!(app.queue_idx, 20);
+        assert_eq!(app.pending_next_idx, Some(15));
+    }
+
+    #[test]
+    fn trim_queue_overflow_lte_current_drains_front_and_shifts() {
+        let (_dir, mut app, _rx) = make_app();
+        app.queue = (0..(MAX_QUEUE_LEN + 5))
+            .map(|i| make_track(&i.to_string()))
+            .collect();
+        app.current_index = Some(10);
+        app.queue_idx = 20;
+        app.pending_next_idx = Some(3);
+
+        let dropped = app.trim_queue();
+        assert_eq!(dropped, 5);
+        assert_eq!(app.queue.len(), MAX_QUEUE_LEN);
+        assert_eq!(app.queue[0].id, "5");
+        assert_eq!(app.current_index, Some(5));
+        assert_eq!(app.queue_idx, 15);
+        assert_eq!(app.pending_next_idx, None);
+    }
+
+    #[test]
+    fn trim_queue_overflow_gt_current_drains_front_and_truncates_tail() {
+        let (_dir, mut app, _rx) = make_app();
+        app.queue = (0..(MAX_QUEUE_LEN + 10))
+            .map(|i| make_track(&i.to_string()))
+            .collect();
+        app.current_index = Some(4);
+        app.queue_idx = MAX_QUEUE_LEN + 8;
+        app.pending_next_idx = Some(MAX_QUEUE_LEN + 7);
+
+        let dropped = app.trim_queue();
+        assert_eq!(dropped, 4);
+        assert_eq!(app.queue.len(), MAX_QUEUE_LEN);
+        assert_eq!(app.queue[0].id, "4");
+        assert_eq!(app.current_index, Some(0));
+        assert_eq!(app.queue_idx, MAX_QUEUE_LEN - 1);
+        assert_eq!(app.pending_next_idx, None);
+    }
+
+    #[test]
+    fn trim_queue_current_none_drains_front() {
+        let (_dir, mut app, _rx) = make_app();
+        app.queue = (0..(MAX_QUEUE_LEN + 3))
+            .map(|i| make_track(&i.to_string()))
+            .collect();
+        app.current_index = None;
+        app.queue_idx = 5;
+        app.pending_next_idx = Some(2);
+
+        let dropped = app.trim_queue();
+        assert_eq!(dropped, 3);
+        assert_eq!(app.queue.len(), MAX_QUEUE_LEN);
+        assert_eq!(app.queue[0].id, "3");
+        assert_eq!(app.current_index, None);
+        assert_eq!(app.queue_idx, 2);
+        assert_eq!(app.pending_next_idx, None);
+    }
+
+    #[test]
+    fn play_from_home_and_enqueue_preserve_new_track_when_full_at_zero() {
+        let (_dir, mut app, _rx) = make_app();
+        app.queue = (0..MAX_QUEUE_LEN).map(|i| make_track(&i.to_string())).collect();
+        app.current_index = Some(0);
+
+        let new_home = make_track("home-new");
+        app.play_from_home(new_home.clone());
+        assert_eq!(app.queue.len(), MAX_QUEUE_LEN);
+        assert_eq!(app.queue[0].id, "0");
+        assert_eq!(app.current_track.as_ref().map(|t| t.id.as_str()), Some("home-new"));
+        let idx = app.current_index.unwrap();
+        assert_eq!(app.queue[idx].id, "home-new");
+
+        app.current_index = Some(0);
+        let new_enq = make_track("enq-new");
+        app.enqueue_track(new_enq.clone(), false);
+        assert_eq!(app.queue.len(), MAX_QUEUE_LEN);
+        assert_eq!(app.queue[0].id, "0");
+        assert!(app.queue.iter().any(|t| t.id == "enq-new"));
+        assert!(app.status_msg.contains("Queued: Title enq-new"));
+    }
+
+    #[test]
+    fn modal_mouse_swallow_and_scrolled_playlist_click() {
+        let (_dir, mut app, _rx) = make_app();
+        app.view = View::Tracks;
+        app.tracks = vec![make_track("1"), make_track("2")];
+        app.selected = 0;
+        app.table_rows_bounds = Some(Rect::new(0, 0, 40, 10));
+        app.visible_row_indices = vec![0, 1];
+
+        // show_help scrolls and closes on left-click without touching underlying table
+        app.show_help = true;
+        app.help_scroll = 0;
+        app.handle_mouse(mouse(MouseEventKind::ScrollDown, 5, 1));
+        assert_eq!(app.help_scroll, 2);
+        app.handle_mouse(mouse(MouseEventKind::ScrollUp, 5, 1));
+        assert_eq!(app.help_scroll, 0);
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 5, 1));
+        assert!(!app.show_help);
+        assert_eq!(app.selected, 0);
+
+        // devices_modal_open closes on left-click
+        app.devices_modal_open = true;
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 5, 1));
+        assert!(!app.devices_modal_open);
+        assert_eq!(app.selected, 0);
+
+        // Other modals swallow click & scroll without changing state
+        app.history_modal_open = true;
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 5, 1));
+        app.handle_mouse(mouse(MouseEventKind::ScrollDown, 5, 1));
+        assert!(app.history_modal_open);
+        assert_eq!(app.selected, 0);
+        app.history_modal_open = false;
+
+        app.add_picker_open = true;
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 5, 1));
+        assert!(app.add_picker_open);
+        assert_eq!(app.selected, 0);
+        app.add_picker_open = false;
+
+        app.prompt_mode = Some(PromptMode::CreatePlaylist);
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 5, 1));
+        assert!(app.prompt_mode.is_some());
+        assert_eq!(app.selected, 0);
+        app.prompt_mode = None;
+
+        // Scrolled playlist click selects scroll + row offset
+        for i in 0..5 {
+            let _ = app.store.create_playlist(&format!("PL {i}"), vec![make_track(&format!("t{i}"))]);
+        }
+        app.view = View::Playlists;
+        app.playlist_focus = PlaylistFocus::List;
+        app.playlist_idx = 0;
+        app.playlist_list_bounds = Some(Rect::new(0, 0, 30, 10));
+        app.table_rows_bounds = None;
+        app.playlist_list_scroll = 2;
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 5, 4));
+        assert_eq!(app.playlist_idx, 3); // scroll(2) + (row(4) - (y(0) + 3)) = 3
+
+        // Dual-pane playlist tracks click while focus is List switches focus to Tracks & selects row
+        app.playlist_focus = PlaylistFocus::List;
+        app.table_rows_bounds = Some(Rect::new(30, 0, 40, 10));
+        app.visible_row_indices = vec![0];
+        app.table_scroll = 0;
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 35, 0));
+        assert_eq!(app.playlist_focus, PlaylistFocus::Tracks);
+    }
+
+    #[test]
+    fn consecutive_errors_cap_and_reset_on_manual_play() {
+        let (_dir, mut app, _rx) = make_app();
+        app.queue = vec![make_track("1"), make_track("2"), make_track("3")];
+        app.current_index = Some(0);
+        app.current_track = Some(app.queue[0].clone());
+        app.play_gen = 1;
+        app.retried_current = true;
+        app.consecutive_errors = 0;
+
+        // First error after retry auto-skips once and preserves consecutive_errors = 1
+        app.handle_bg_event(BgEvent::PlayError {
+            gen: 1,
+            error: "fail 1".to_string(),
+        });
+        assert_eq!(app.consecutive_errors, 1);
+        assert_eq!(app.current_index, Some(1));
+
+        // Second error after retry does NOT cascade further
+        app.retried_current = true;
+        let gen2 = app.play_gen;
+        app.handle_bg_event(BgEvent::PlayError {
+            gen: gen2,
+            error: "fail 2".to_string(),
+        });
+        assert_eq!(app.consecutive_errors, 2);
+        assert_eq!(app.current_index, Some(1));
+
+        // Manual play_track resets consecutive_errors to 0
+        app.play_track(app.queue[2].clone(), Some(2));
+        assert_eq!(app.consecutive_errors, 0);
+    }
+
+    #[test]
+    fn toggle_sort_is_view_only_and_preserves_track_order() {
+        let (_dir, mut app, _rx) = make_app();
+        app.tracks = vec![
+            Track::new("1", "Zebra", "B Artist", "https://youtu.be/1", Some(300)),
+            Track::new("2", "Alpha", "C Artist", "https://youtu.be/2", Some(100)),
+            Track::new("3", "Middle", "A Artist", "https://youtu.be/3", Some(200)),
+        ];
+        let original = app.tracks.clone();
+
+        app.toggle_sort(crate::model::SortColumn::Title);
+        assert_eq!(app.sort_col, crate::model::SortColumn::Title);
+        assert_eq!(app.sort_order, crate::model::SortOrder::Asc);
+        assert_eq!(app.tracks, original);
+
+        app.toggle_sort(crate::model::SortColumn::Title);
+        assert_eq!(app.sort_col, crate::model::SortColumn::Title);
+        assert_eq!(app.sort_order, crate::model::SortOrder::Desc);
+        assert_eq!(app.tracks, original);
+
+        app.toggle_sort(crate::model::SortColumn::Index);
+        assert_eq!(app.sort_col, crate::model::SortColumn::Index);
+        assert_eq!(app.sort_order, crate::model::SortOrder::Asc);
+        assert_eq!(app.tracks, original);
     }
 }

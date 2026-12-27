@@ -122,14 +122,6 @@ async fn run_tui(
         app.start_search(&q);
     } else {
         app.restore_session();
-        if let Some(seed) = store
-            .history()
-            .into_iter()
-            .next()
-            .or_else(|| store.saved().into_iter().next())
-        {
-            app.request_suggestions(&seed.id);
-        }
     }
 
     if let Err(err) = {
@@ -219,12 +211,7 @@ async fn run_tui(
                         let _ = tx.send(BgEvent::CollectionLoaded { name, result: res });
                     });
                 }
-                eff @ (Effect::PlayTrack { .. } | Effect::RetryTrack { .. }) => {
-                    let (gen, track, fresh) = match eff {
-                        Effect::PlayTrack { gen, track } => (gen, track, false),
-                        Effect::RetryTrack { gen, track } => (gen, track, true),
-                        _ => unreachable!(),
-                    };
+                Effect::PlayTrack { gen, track } | Effect::RetryTrack { gen, track } => {
                     // Top priority: immediately abort & kill any previous play/prefetch yt-dlp
                     if let Some(prev) = active_play_task.take() {
                         prev.abort();
@@ -236,9 +223,6 @@ async fn run_tui(
                     let tx = fx_bg_tx.clone();
                     let notify = fx_poll_notify.clone();
                     p.set_active_gen(gen);
-                    if fresh {
-                        p.invalidate_stream_cache(&track.id);
-                    }
                     active_play_task = Some(tokio::spawn(async move {
                         let info = match p.resolve_stream_info_async(&track).await {
                             Ok(info) => info,
@@ -300,17 +284,6 @@ async fn run_tui(
                         let _ = tx.send(BgEvent::RadioLoaded {
                             seed_id,
                             auto_play,
-                            result: res,
-                        });
-                    });
-                }
-                Effect::FetchSuggestions(seed_id) => {
-                    let ytm_c = fx_ytm.clone();
-                    let tx = fx_bg_tx.clone();
-                    tokio::spawn(async move {
-                        let res = ytm_c.get_radio_tracks(&seed_id, 12).await;
-                        let _ = tx.send(BgEvent::SuggestionsLoaded {
-                            seed_id,
                             result: res,
                         });
                     });
@@ -391,10 +364,7 @@ async fn run_tui(
                     let tx = fx_bg_tx.clone();
                     tokio::task::spawn_blocking(move || {
                         let v = p.set_volume(val);
-                        let _ = tx.send(BgEvent::VolumeUpdated {
-                            volume: v,
-                            muted: None,
-                        });
+                        let _ = tx.send(BgEvent::VolumeUpdated { volume: v });
                     });
                 }
                 Effect::AddVolume(delta) => {
@@ -402,10 +372,7 @@ async fn run_tui(
                     let tx = fx_bg_tx.clone();
                     tokio::task::spawn_blocking(move || {
                         let v = p.add_volume(delta);
-                        let _ = tx.send(BgEvent::VolumeUpdated {
-                            volume: v,
-                            muted: None,
-                        });
+                        let _ = tx.send(BgEvent::VolumeUpdated { volume: v });
                     });
                 }
                 Effect::ToggleMute => {

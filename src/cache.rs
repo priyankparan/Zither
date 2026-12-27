@@ -1,22 +1,15 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 pub const MAX_CACHED_AUDIO_FILES: usize = 15;
 pub const MAX_CACHED_AUDIO_BYTES: u64 = 200 * 1024 * 1024;
-pub const MAX_STREAM_URL_ENTRIES: usize = 128;
 pub const STALE_PART_FILE_AGE: Duration = Duration::from_secs(10 * 60);
 
-#[derive(Debug, Clone)]
-struct CachedStream {
-    url: String,
-    expires_at: Instant,
-}
-
-/// Manages all ephemeral runtime caches (in-memory stream URLs, XDG cache dir,
-/// and temporary mpv IPC sockets) and guarantees complete teardown on exit.
+/// Manages all ephemeral runtime caches (XDG cache dir and temporary mpv IPC sockets)
+/// and guarantees complete teardown on exit.
 #[derive(Clone)]
 pub struct CacheManager {
     inner: Arc<CacheInner>,
@@ -25,7 +18,6 @@ pub struct CacheManager {
 struct CacheInner {
     cache_dir: PathBuf,
     temp_paths: Mutex<HashSet<PathBuf>>,
-    stream_urls: Mutex<HashMap<String, CachedStream>>,
 }
 
 impl CacheManager {
@@ -39,7 +31,6 @@ impl CacheManager {
             inner: Arc::new(CacheInner {
                 cache_dir: dir,
                 temp_paths: Mutex::new(temp_paths),
-                stream_urls: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -61,58 +52,6 @@ impl CacheManager {
         }
     }
 
-    pub fn get_stream_url(&self, video_id: &str) -> Option<String> {
-        let mut guard = self.inner.stream_urls.lock().ok()?;
-        let now = Instant::now();
-        if let Some(entry) = guard.get(video_id) {
-            if entry.expires_at > now {
-                return Some(entry.url.clone());
-            }
-        }
-        guard.remove(video_id);
-        None
-    }
-
-    pub fn put_stream_url(&self, video_id: &str, url: String, ttl: Duration) {
-        if let Ok(mut guard) = self.inner.stream_urls.lock() {
-            let now = Instant::now();
-            guard.retain(|_, v| v.expires_at > now);
-            while guard.len() >= MAX_STREAM_URL_ENTRIES && !guard.contains_key(video_id) {
-                let evict_key = guard
-                    .iter()
-                    .min_by_key(|(_, v)| v.expires_at)
-                    .map(|(k, _)| k.clone());
-                match evict_key {
-                    Some(k) => {
-                        guard.remove(&k);
-                    }
-                    None => break,
-                }
-            }
-            guard.insert(
-                video_id.to_string(),
-                CachedStream {
-                    url,
-                    expires_at: now + ttl,
-                },
-            );
-        }
-    }
-
-    pub fn invalidate_stream_url(&self, video_id: &str) {
-        if let Ok(mut guard) = self.inner.stream_urls.lock() {
-            guard.remove(video_id);
-        }
-    }
-
-    pub fn stream_cache_len(&self) -> usize {
-        self.inner
-            .stream_urls
-            .lock()
-            .map(|g| g.len())
-            .unwrap_or(0)
-    }
-
     /// Cap downloaded `/tmp/zither-track-*` audio files by count and total byte size,
     /// deleting oldest files first while optionally protecting the currently active file.
     pub fn prune_audio_cache(&self, protect: Option<&Path>) -> usize {
@@ -125,16 +64,12 @@ impl CacheManager {
     }
 
     /// Purge all ephemeral caches:
-    /// - in-memory resolved stream URL cache
     /// - in-memory lyrics cache
     /// - registered temp files and `/tmp/zither-*` artifacts owned by this pid
     /// - `$XDG_CACHE_HOME/zither` directory and all nested files
     ///
     /// Never touches `$XDG_DATA_HOME/zither`.
     pub fn clear_all(&self) {
-        if let Ok(mut streams) = self.inner.stream_urls.lock() {
-            streams.clear();
-        }
         crate::lyrics::clear_lyrics_cache();
 
         if let Ok(mut paths) = self.inner.temp_paths.lock() {
@@ -260,12 +195,19 @@ pub fn prune_audio_cache_in(
         b_prot.cmp(&a_prot).then_with(|| b.2.cmp(&a.2))
     });
 
+    let now = SystemTime::now();
     let mut kept_count = 0usize;
     let mut kept_bytes = 0u64;
 
-    for (path, len, _) in files {
+    for (path, len, mtime) in files {
         let is_protected = protect.is_some_and(|p| p == path.as_path());
-        if is_protected || (kept_count < max_files && kept_bytes.saturating_add(len) <= max_bytes) {
+        let is_recent = now
+            .duration_since(mtime)
+            .is_ok_and(|age| age < STALE_PART_FILE_AGE);
+        if is_protected
+            || is_recent
+            || (kept_count < max_files && kept_bytes.saturating_add(len) <= max_bytes)
+        {
             kept_count += 1;
             kept_bytes = kept_bytes.saturating_add(len);
         } else if fs::remove_file(&path).is_ok() {
@@ -282,19 +224,29 @@ mod tests {
     #[test]
     fn prunes_audio_cache_by_count_and_bytes_keeping_protected() {
         let dir = tempfile::tempdir().unwrap();
-        let make = |name: &str, size: usize| {
+        let old_base = SystemTime::now() - STALE_PART_FILE_AGE - Duration::from_secs(300);
+        let make = |name: &str, size: usize, age_offset_secs: u64| {
             let p = dir.path().join(name);
+            let f = fs::File::create(&p).unwrap();
             fs::write(&p, vec![0u8; size]).unwrap();
-            std::thread::sleep(Duration::from_millis(15));
+            f.set_modified(old_base + Duration::from_secs(age_offset_secs))
+                .unwrap();
             p
         };
 
-        let f1 = make("zither-track-1.webm", 100);
-        let f2 = make("zither-track-2.m4a", 100);
-        let f3 = make("zither-track-3.opus", 100);
-        let part = make("zither-track-4.webm.part", 500);
+        let f1 = make("zither-track-1.webm", 100, 10);
+        let f2 = make("zither-track-2.m4a", 100, 20);
+        let f3 = make("zither-track-3.opus", 100, 30);
+        let part = make("zither-track-4.webm.part", 500, 40);
+        // Set part file to fresh so it stays untouched
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&part)
+            .unwrap()
+            .set_modified(SystemTime::now())
+            .unwrap();
 
-        // Protect oldest file f1; cap to 2 files -> f2 deleted, f1 & f3 kept, .part untouched.
+        // Protect oldest file f1; cap to 2 files -> f2 deleted, f1 & f3 kept, fresh .part untouched.
         let removed = prune_audio_cache_in(dir.path(), 2, 10_000, Some(&f1));
         assert_eq!(removed, 1);
         assert!(f1.exists());
@@ -310,55 +262,61 @@ mod tests {
     }
 
     #[test]
-    fn prunes_stale_part_files_only() {
+    fn protects_recent_audio_files_from_cross_instance_prune() {
         let dir = tempfile::tempdir().unwrap();
-        let fresh_part = dir.path().join("zither-track-fresh.webm.part");
-        let stale_part = dir.path().join("zither-track-stale.webm.part");
-        fs::write(&fresh_part, b"fresh").unwrap();
-        let f = fs::File::create(&stale_part).unwrap();
+        let recent = dir.path().join("zither-track-recent.webm");
+        let old = dir.path().join("zither-track-old.webm");
+        fs::write(&recent, vec![0u8; 500]).unwrap();
+        let f = fs::File::create(&old).unwrap();
+        fs::write(&old, vec![0u8; 500]).unwrap();
         f.set_modified(SystemTime::now() - STALE_PART_FILE_AGE - Duration::from_secs(60))
             .unwrap();
         drop(f);
 
-        let removed = prune_audio_cache_in(dir.path(), 10, 10_000, None);
+        // Even with max_files=0 and max_bytes=0, recent unprotected file is kept.
+        let removed = prune_audio_cache_in(dir.path(), 0, 0, None);
+        assert_eq!(removed, 1);
+        assert!(recent.exists());
+        assert!(!old.exists());
+    }
+
+    #[test]
+    fn prunes_stale_part_files_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh_part = dir.path().join("zither-track-fresh.webm.part");
+        let stale_part = dir.path().join("zither-track-stale.webm.part");
+        let protected_stale_part = dir.path().join("zither-track-prot.webm.part");
+        fs::write(&fresh_part, b"fresh").unwrap();
+        let stale_mtime = SystemTime::now() - STALE_PART_FILE_AGE - Duration::from_secs(60);
+        for p in [&stale_part, &protected_stale_part] {
+            let f = fs::File::create(p).unwrap();
+            f.set_modified(stale_mtime).unwrap();
+        }
+
+        let removed = prune_audio_cache_in(dir.path(), 10, 10_000, Some(&protected_stale_part));
         assert_eq!(removed, 1);
         assert!(fresh_part.exists());
+        assert!(protected_stale_part.exists());
         assert!(!stale_part.exists());
     }
 
     #[test]
-    fn stream_urls_cap_and_purge_expired() {
+    fn register_temp_path_deduplicates_entries() {
         let dir = tempfile::tempdir().unwrap();
         let cache = CacheManager::new(Some(dir.path().to_path_buf()));
-        cache.put_stream_url("expired", "https://example.com/old".into(), Duration::ZERO);
-        std::thread::sleep(Duration::from_millis(5));
-        for i in 0..(MAX_STREAM_URL_ENTRIES + 5) {
-            cache.put_stream_url(
-                &format!("v-{i}"),
-                format!("https://example.com/{i}"),
-                Duration::from_secs(60 + i as u64),
-            );
-        }
-        assert_eq!(cache.stream_cache_len(), MAX_STREAM_URL_ENTRIES);
-        assert_eq!(cache.get_stream_url("expired"), None);
-        assert_eq!(cache.get_stream_url("v-0"), None);
-        assert_eq!(
-            cache.get_stream_url(&format!("v-{}", MAX_STREAM_URL_ENTRIES + 4)),
-            Some(format!(
-                "https://example.com/{}",
-                MAX_STREAM_URL_ENTRIES + 4
-            ))
-        );
+        let initial_len = cache.inner.temp_paths.lock().unwrap().len();
+        let p = dir.path().join("zither-track-dedup.webm");
+        cache.register_temp_path(p.clone());
+        cache.register_temp_path(p);
+        assert_eq!(cache.inner.temp_paths.lock().unwrap().len(), initial_len + 1);
     }
 
     #[test]
-    fn clear_all_clears_stream_urls_and_lyrics_cache() {
+    fn clear_all_clears_lyrics_cache() {
         let dir = tempfile::tempdir().unwrap();
         let cache = CacheManager::new(Some(dir.path().to_path_buf()));
-        cache.put_stream_url("v1", "https://example.com/1".into(), Duration::from_secs(60));
         crate::lyrics::cache_lyrics("clear-all-test-id", crate::lyrics::LyricsData::NotFound);
         cache.clear_all();
-        assert_eq!(cache.stream_cache_len(), 0);
         assert_eq!(crate::lyrics::cached_lyrics("clear-all-test-id"), None);
     }
 }

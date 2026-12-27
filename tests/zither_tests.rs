@@ -2,10 +2,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 use std::fs;
-use std::time::Duration;
 use tempfile::TempDir;
 use tokio::sync::mpsc;
-use zither::app::{App, BgEvent, Effect, HomeRowKind, PlaylistFocus, PromptMode, View};
+use zither::app::{App, BgEvent, Effect, PlaylistFocus, PromptMode, View};
 use zither::cache::{CacheGuard, CacheManager};
 use zither::model::{
     format_time, parse_artist_title, sanitize_text, truncate, Track,
@@ -183,8 +182,6 @@ fn test_cache_guard_wipes_caches_on_drop_without_touching_user_data() {
     {
         let mgr = CacheManager::new(Some(cache_subdir.clone()));
         mgr.register_temp_path(fake_sock.clone());
-        mgr.put_stream_url("v1", "https://stream.example/1".to_string(), Duration::from_secs(60));
-        assert_eq!(mgr.stream_cache_len(), 1);
         let _guard = CacheGuard::new(mgr);
     }
 
@@ -497,7 +494,7 @@ fn test_volume_mode_and_system_mixer_parsers() {
 }
 
 #[test]
-fn test_home_header_snap_and_playlist_focus() {
+fn test_saved_toggle_and_playlist_focus() {
     let dir = TempDir::new().unwrap();
     let store = LibraryStore::new(Some(dir.path().to_path_buf()));
     let bad_track = Track::new(
@@ -507,19 +504,13 @@ fn test_home_header_snap_and_playlist_focus() {
         "https://youtu.be/b1",
         Some(100),
     );
-    store.toggle_saved(bad_track);
+    assert!(store.toggle_saved(bad_track.clone()));
+    assert!(store.is_saved("b1"));
+    assert!(!store.toggle_saved(bad_track));
+    assert!(!store.is_saved("b1"));
 
     let (tx, _rx) = mpsc::unbounded_channel();
     let mut app = App::new(store.clone(), tx);
-    let rows = app.home_rows();
-    let saved_idx = rows
-        .iter()
-        .position(|r| r.kind == HomeRowKind::Track && r.track.as_ref().is_some_and(|t| t.id == "b1"))
-        .unwrap();
-    app.selected = saved_idx;
-    app.handle_key(key(KeyCode::Char('b')));
-    let after = app.home_rows();
-    assert!(after.is_empty() || after[app.selected].kind != HomeRowKind::Header);
 
     let _ = store.create_playlist("Local Only", vec![]);
     assert!(store.get_playlist("Local Only").is_some());

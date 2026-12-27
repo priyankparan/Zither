@@ -2,7 +2,7 @@ use crate::model::{parse_artist_title, parse_duration_text, CollectionItem, Coll
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::io;
-use std::process::Command;
+use std::process::Stdio;
 use std::time::Duration;
 use url::Url;
 
@@ -11,6 +11,7 @@ const YTM_SONGS_SEARCH_PARAMS: &str = "EgWKAQIIAWoMEA4QChADEAQQCRAF";
 const YTM_ARTISTS_SEARCH_PARAMS: &str = "EgWKAQIgAWoMEA4QChADEAQQCRAF";
 const YTM_ALBUMS_SEARCH_PARAMS: &str = "EgWKAQIYAWoMEA4QChADEAQQCRAF";
 const MAX_JSON_DEPTH: usize = 32;
+const YTDLP_SEARCH_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn innertube_context() -> Value {
     json!({
@@ -172,9 +173,7 @@ impl YTMusicClient {
         }
 
         let url = format!("https://music.youtube.com/watch?v={seed_id}&list=RDAMVM{seed_id}");
-        let fallback = tokio::task::spawn_blocking(move || search_via_ytdlp(&url, limit + 1))
-            .await
-            .map_err(|e| format!("Radio worker failed: {e}"))??;
+        let fallback = search_via_ytdlp(&url, limit + 1).await?;
         Ok(fallback
             .into_iter()
             .filter(|t| t.id != seed_id && t.duration.is_none_or(|d| d <= 900))
@@ -230,10 +229,7 @@ pub async fn search_tracks(
                 }
             }
         }
-        let query_owned = target.to_string();
-        return tokio::task::spawn_blocking(move || search_via_ytdlp(&query_owned, limit))
-            .await
-            .map_err(|e| format!("Search worker failed: {e}"))?;
+        return search_via_ytdlp(target, limit).await;
     }
 
     // Strictly YouTube Music songs — never fall back to generic YouTube ytsearch:
@@ -243,28 +239,36 @@ pub async fn search_tracks(
     client.search_songs(target, limit).await
 }
 
-fn search_via_ytdlp(target: &str, limit: usize) -> Result<Vec<Track>, String> {
+async fn search_via_ytdlp(target: &str, limit: usize) -> Result<Vec<Track>, String> {
     if !target.starts_with("http://") && !target.starts_with("https://") {
         return Err("Generic YouTube search is disabled; use YouTube Music API".to_string());
     }
-    let ytdlp_target = target.to_string();
 
-    let out = Command::new("yt-dlp")
-        .args([
-            &ytdlp_target,
-            "--flat-playlist",
-            "--dump-single-json",
-            "--no-warnings",
-            "--no-cache-dir",
-        ])
-        .output()
-        .map_err(|e| {
-            if e.kind() == io::ErrorKind::NotFound {
-                "yt-dlp not found in PATH".to_string()
-            } else {
-                format!("Failed to launch yt-dlp: {e}")
-            }
-        })?;
+    let mut cmd = tokio::process::Command::new("yt-dlp");
+    cmd.args([
+        target,
+        "--flat-playlist",
+        "--dump-single-json",
+        "--no-warnings",
+        "--no-cache-dir",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+
+    let child = cmd.spawn().map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            "yt-dlp not found in PATH".to_string()
+        } else {
+            format!("Failed to launch yt-dlp: {e}")
+        }
+    })?;
+
+    let out = tokio::time::timeout(YTDLP_SEARCH_TIMEOUT, child.wait_with_output())
+        .await
+        .map_err(|_| "yt-dlp timed out after 15s".to_string())?
+        .map_err(|e| format!("Failed to wait for yt-dlp: {e}"))?;
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     if !out.status.success() || stdout.trim().is_empty() {
@@ -699,5 +703,102 @@ mod tests {
             "lengthText": { "runs": [{ "text": "3:00:00" }] }
         });
         assert!(parse_playlist_panel_video_renderer(&compilation).is_none());
+    }
+
+    #[test]
+    fn collect_helpers_respect_max_json_depth() {
+        let wrap_deep = |leaf: Value| {
+            let mut v = leaf;
+            for _ in 0..(MAX_JSON_DEPTH + 5) {
+                v = serde_json::json!({ "nested": [v] });
+            }
+            v
+        };
+
+        let radio_leaf = serde_json::json!({
+            "playlistPanelVideoRenderer": {
+                "videoId": "deep1",
+                "title": { "runs": [{ "text": "Deep Track" }] },
+                "longBylineText": { "runs": [{ "text": "Artist" }] },
+                "lengthText": { "runs": [{ "text": "3:00" }] }
+            }
+        });
+        let item_leaf = serde_json::json!({
+            "musicResponsiveListItemRenderer": {
+                "playlistItemData": { "videoId": "deep2", "playlistSetVideoId": "set2" },
+                "navigationEndpoint": { "browseEndpoint": { "browseId": "UCdeep" } },
+                "flexColumns": [
+                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Deep Song" }] } } },
+                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Artist" }, { "text": " • " }, { "text": "2:00" }] } } }
+                ]
+            }
+        });
+
+        let deep_radio = wrap_deep(radio_leaf);
+        let deep_item = wrap_deep(item_leaf);
+
+        let mut radio_out = Vec::new();
+        let mut seen = HashSet::new();
+        collect_radio_tracks(&deep_radio, &mut radio_out, &mut seen, 10, 0);
+        assert!(radio_out.is_empty());
+
+        let mut tracks_out = Vec::new();
+        seen.clear();
+        collect_renderer_tracks(&deep_item, &mut tracks_out, &mut seen, 10, 0);
+        assert!(tracks_out.is_empty());
+
+        let mut set_out = Vec::new();
+        seen.clear();
+        collect_renderer_tracks_with_set_id(&deep_item, &mut set_out, &mut seen, 10, 0);
+        assert!(set_out.is_empty());
+
+        let mut col_out = Vec::new();
+        seen.clear();
+        collect_collection_items(
+            &deep_item,
+            CollectionKind::Artist,
+            &mut col_out,
+            &mut seen,
+            10,
+            0,
+        );
+        assert!(col_out.is_empty());
+    }
+
+    #[test]
+    fn collect_and_ytdlp_truncate_to_limit() {
+        let make_item = |id: &str| {
+            serde_json::json!({
+                "musicResponsiveListItemRenderer": {
+                    "playlistItemData": { "videoId": id },
+                    "flexColumns": [
+                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": id }] } } },
+                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Artist" }] } } }
+                    ]
+                }
+            })
+        };
+        let tree = serde_json::json!({
+            "items": [make_item("v1"), make_item("v2"), make_item("v3")]
+        });
+        let mut tracks = Vec::new();
+        let mut seen = HashSet::new();
+        collect_renderer_tracks(&tree, &mut tracks, &mut seen, 2, 0);
+        assert_eq!(tracks.len(), 2);
+
+        let raw = serde_json::json!({
+            "entries": [
+                { "id": "a", "title": "A", "duration": 100 },
+                { "id": "b", "title": "B", "duration": 120 },
+                { "id": "c", "title": "C", "duration": 140 }
+            ]
+        })
+        .to_string();
+        let mut ytdlp_tracks = parse_ytdlp_json_str(&raw).unwrap();
+        assert_eq!(ytdlp_tracks.len(), 3);
+        ytdlp_tracks.truncate(2);
+        assert_eq!(ytdlp_tracks.len(), 2);
+        assert_eq!(ytdlp_tracks[0].id, "a");
+        assert_eq!(ytdlp_tracks[1].id, "b");
     }
 }

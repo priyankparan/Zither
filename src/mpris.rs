@@ -1,4 +1,4 @@
-use crate::model::Track;
+use crate::model::{finite_non_negative, Track};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
@@ -53,20 +53,36 @@ pub fn loop_status_from_flags(repeat: bool, repeat_one: bool) -> &'static str {
     }
 }
 
-fn finite_non_negative(v: f64) -> f64 {
-    if v.is_finite() {
-        v.max(0.0)
-    } else {
-        0.0
-    }
-}
-
 fn normalize_loop_status(status: &str) -> &'static str {
     match status.trim().to_ascii_lowercase().as_str() {
         "track" => "Track",
         "playlist" => "Playlist",
         _ => "None",
     }
+}
+
+fn seek_offset_secs(offset_us: i64) -> i64 {
+    if offset_us == 0 {
+        return 0;
+    }
+    let rounded = (offset_us as f64 / 1_000_000.0).round() as i64;
+    if rounded == 0 {
+        offset_us.signum()
+    } else {
+        rounded
+    }
+}
+
+fn track_object_path_str(track: &Track) -> String {
+    let safe_id: String = track
+        .id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    format!(
+        "/org/mpris/MediaPlayer2/Track/{}",
+        if safe_id.is_empty() { "track" } else { &safe_id }
+    )
 }
 
 struct MprisRoot;
@@ -158,14 +174,27 @@ impl MprisPlayer {
     }
 
     fn seek(&self, offset: i64) {
-        let _ = self.tx.send(MprisCommand::Seek(offset / 1_000_000));
+        let _ = self.tx.send(MprisCommand::Seek(seek_offset_secs(offset)));
     }
 
-    fn set_position(&self, _track_id: OwnedObjectPath, position_us: i64) {
-        let secs = (position_us.max(0) as f64) / 1_000_000.0;
-        if let Ok(mut g) = self.snapshot.lock() {
-            g.position_us = position_us.max(0);
+    fn set_position(&self, track_id: OwnedObjectPath, position_us: i64) {
+        let matches_current = self
+            .snapshot
+            .lock()
+            .ok()
+            .and_then(|g| {
+                if g.status == "Stopped" {
+                    return Some(false);
+                }
+                g.track
+                    .as_ref()
+                    .map(|t| track_object_path_str(t) == track_id.as_str())
+            })
+            .unwrap_or(false);
+        if !matches_current {
+            return;
         }
+        let secs = (position_us.max(0) as f64) / 1_000_000.0;
         let _ = self.tx.send(MprisCommand::SetPosition(secs));
     }
 
@@ -188,9 +217,6 @@ impl MprisPlayer {
     #[zbus(property)]
     fn set_loop_status(&self, status: String) {
         let normalized = normalize_loop_status(&status).to_string();
-        if let Ok(mut g) = self.snapshot.lock() {
-            g.loop_status = normalized.clone();
-        }
         let _ = self.tx.send(MprisCommand::SetLoopStatus(normalized));
     }
 
@@ -206,9 +232,6 @@ impl MprisPlayer {
 
     #[zbus(property)]
     fn set_shuffle(&self, value: bool) {
-        if let Ok(mut g) = self.snapshot.lock() {
-            g.shuffle = value;
-        }
         let _ = self.tx.send(MprisCommand::SetShuffle(value));
     }
 
@@ -230,9 +253,6 @@ impl MprisPlayer {
         } else {
             return;
         };
-        if let Ok(mut g) = self.snapshot.lock() {
-            g.volume = clamped;
-        }
         let _ = self.tx.send(MprisCommand::SetVolume(clamped));
     }
 
@@ -293,15 +313,7 @@ fn build_metadata_map(snap: &MprisSnapshot) -> HashMap<String, OwnedValue> {
     let Some(track) = &snap.track else {
         return map;
     };
-    let safe_id: String = track
-        .id
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect();
-    let path_str = format!(
-        "/org/mpris/MediaPlayer2/Track/{}",
-        if safe_id.is_empty() { "track" } else { &safe_id }
-    );
+    let path_str = track_object_path_str(track);
     if let Ok(obj_path) = OwnedObjectPath::try_from(path_str) {
         if let Ok(v) = OwnedValue::try_from(Value::ObjectPath(obj_path.into_inner())) {
             map.insert("mpris:trackid".to_string(), v);
@@ -335,6 +347,79 @@ fn build_metadata_map(snap: &MprisSnapshot) -> HashMap<String, OwnedValue> {
 }
 
 const SEEK_SIGNAL_THRESHOLD_US: u64 = 2_000_000;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SnapshotChanges {
+    status_changed: bool,
+    track_changed: bool,
+    loop_changed: bool,
+    shuffle_changed: bool,
+    volume_changed: bool,
+    seeked: bool,
+    next_pos: i64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_snapshot_update(
+    g: &mut MprisSnapshot,
+    track: Option<&Track>,
+    paused: bool,
+    idle: bool,
+    position_s: f64,
+    duration_s: f64,
+    loop_status: &str,
+    shuffle: bool,
+    volume: f64,
+) -> SnapshotChanges {
+    let next_status = if idle || track.is_none() {
+        "Stopped"
+    } else if paused {
+        "Paused"
+    } else {
+        "Playing"
+    }
+    .to_string();
+    let safe_pos_s = finite_non_negative(position_s);
+    let safe_dur_s = finite_non_negative(duration_s);
+    let next_pos = (safe_pos_s * 1_000_000.0) as i64;
+    let next_loop = normalize_loop_status(loop_status).to_string();
+    let next_vol = if volume.is_finite() {
+        volume.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+
+    let prev_track_id = g.track.as_ref().map(|t| t.id.as_str());
+    let next_track_id = track.map(|t| t.id.as_str());
+    let same_track = prev_track_id.is_some() && prev_track_id == next_track_id;
+    let status_changed = g.status != next_status;
+    let track_changed =
+        prev_track_id != next_track_id || (g.duration_s - safe_dur_s).abs() > 0.5;
+    let loop_changed = g.loop_status != next_loop;
+    let shuffle_changed = g.shuffle != shuffle;
+    let volume_changed = (g.volume - next_vol).abs() > 0.005;
+    let seeked = same_track
+        && !track_changed
+        && next_pos.abs_diff(g.position_us) > SEEK_SIGNAL_THRESHOLD_US;
+
+    g.status = next_status;
+    g.position_us = next_pos;
+    g.track = track.cloned();
+    g.duration_s = safe_dur_s;
+    g.loop_status = next_loop;
+    g.shuffle = shuffle;
+    g.volume = next_vol;
+
+    SnapshotChanges {
+        status_changed,
+        track_changed,
+        loop_changed,
+        shuffle_changed,
+        volume_changed,
+        seeked,
+        next_pos,
+    }
+}
 
 pub struct MprisService {
     snapshot: Arc<Mutex<MprisSnapshot>>,
@@ -396,70 +481,29 @@ impl MprisService {
         shuffle: bool,
         volume: f64,
     ) {
-        let next_status = if idle || track.is_none() {
-            "Stopped"
-        } else if paused {
-            "Paused"
-        } else {
-            "Playing"
-        }
-        .to_string();
-        let safe_pos_s = finite_non_negative(position_s);
-        let safe_dur_s = finite_non_negative(duration_s);
-        let next_pos = (safe_pos_s * 1_000_000.0) as i64;
-        let next_loop = normalize_loop_status(loop_status).to_string();
-        let next_vol = if volume.is_finite() {
-            volume.clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-
-        let (
-            status_changed,
-            track_changed,
-            loop_changed,
-            shuffle_changed,
-            volume_changed,
-            seeked,
-        ) = {
+        let changes = {
             let Ok(mut g) = self.snapshot.lock() else {
                 return;
             };
-            let prev_track_id = g.track.as_ref().map(|t| t.id.as_str());
-            let next_track_id = track.map(|t| t.id.as_str());
-            let same_track = prev_track_id.is_some() && prev_track_id == next_track_id;
-            let status_changed = g.status != next_status;
-            let track_changed = prev_track_id != next_track_id
-                || (g.duration_s - safe_dur_s).abs() > 0.5;
-            let loop_changed = g.loop_status != next_loop;
-            let shuffle_changed = g.shuffle != shuffle;
-            let volume_changed = (g.volume - next_vol).abs() > 0.005;
-            let seeked = same_track
-                && !track_changed
-                && next_pos.abs_diff(g.position_us) > SEEK_SIGNAL_THRESHOLD_US;
-            g.status = next_status;
-            g.position_us = next_pos;
-            g.track = track.cloned();
-            g.duration_s = safe_dur_s;
-            g.loop_status = next_loop;
-            g.shuffle = shuffle;
-            g.volume = next_vol;
-            (
-                status_changed,
-                track_changed,
-                loop_changed,
-                shuffle_changed,
-                volume_changed,
-                seeked,
+            apply_snapshot_update(
+                &mut g,
+                track,
+                paused,
+                idle,
+                position_s,
+                duration_s,
+                loop_status,
+                shuffle,
+                volume,
             )
         };
 
-        if status_changed
-            || track_changed
-            || loop_changed
-            || shuffle_changed
-            || volume_changed
-            || seeked
+        if changes.status_changed
+            || changes.track_changed
+            || changes.loop_changed
+            || changes.shuffle_changed
+            || changes.volume_changed
+            || changes.seeked
         {
             if let Some(conn) = &self.conn {
                 if let Ok(iface_ref) = conn
@@ -469,23 +513,23 @@ impl MprisService {
                 {
                     let emitter = iface_ref.signal_emitter();
                     let iface = iface_ref.get().await;
-                    if status_changed {
+                    if changes.status_changed {
                         let _ = iface.playback_status_changed(emitter).await;
                     }
-                    if track_changed {
+                    if changes.track_changed {
                         let _ = iface.metadata_changed(emitter).await;
                     }
-                    if loop_changed {
+                    if changes.loop_changed {
                         let _ = iface.loop_status_changed(emitter).await;
                     }
-                    if shuffle_changed {
+                    if changes.shuffle_changed {
                         let _ = iface.shuffle_changed(emitter).await;
                     }
-                    if volume_changed {
+                    if changes.volume_changed {
                         let _ = iface.volume_changed(emitter).await;
                     }
-                    if seeked {
-                        let _ = MprisPlayer::seeked(emitter, next_pos).await;
+                    if changes.seeked {
+                        let _ = MprisPlayer::seeked(emitter, changes.next_pos).await;
                     }
                 }
             }
@@ -537,9 +581,24 @@ mod tests {
     }
 
     #[test]
-    fn setters_and_set_position_emit_commands() {
+    fn setters_and_set_position_emit_commands_without_mutating_snapshot() {
+        let track = Track {
+            id: "abc".to_string(),
+            title: "Song".to_string(),
+            artist: "Artist".to_string(),
+            url: "https://www.youtube.com/watch?v=abc".to_string(),
+            duration: Some(120),
+        };
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let snapshot = Arc::new(Mutex::new(MprisSnapshot::default()));
+        let snapshot = Arc::new(Mutex::new(MprisSnapshot {
+            status: "Playing".to_string(),
+            position_us: 10_000_000,
+            track: Some(track.clone()),
+            duration_s: 120.0,
+            loop_status: "None".to_string(),
+            shuffle: false,
+            volume: 0.5,
+        }));
         let player = MprisPlayer {
             tx,
             snapshot: snapshot.clone(),
@@ -547,17 +606,119 @@ mod tests {
         player.set_loop_status("playlist".to_string());
         player.set_shuffle(true);
         player.set_volume(1.5);
-        let obj = OwnedObjectPath::try_from("/org/mpris/MediaPlayer2/Track/abc").unwrap();
-        player.set_position(obj, 42_500_000);
+        player.set_volume(f64::NAN);
+        let matching = OwnedObjectPath::try_from(track_object_path_str(&track)).unwrap();
+        let stale = OwnedObjectPath::try_from("/org/mpris/MediaPlayer2/Track/other").unwrap();
+        player.set_position(stale, 30_000_000);
+        player.set_position(matching, 42_500_000);
 
         assert_eq!(rx.try_recv().unwrap(), MprisCommand::SetLoopStatus("Playlist".to_string()));
         assert_eq!(rx.try_recv().unwrap(), MprisCommand::SetShuffle(true));
         assert_eq!(rx.try_recv().unwrap(), MprisCommand::SetVolume(1.0));
         assert_eq!(rx.try_recv().unwrap(), MprisCommand::SetPosition(42.5));
-        assert_eq!(player.loop_status(), "Playlist");
-        assert!(player.shuffle());
-        assert_eq!(player.volume(), 1.0);
-        assert_eq!(player.position(), 42_500_000);
+        assert!(rx.try_recv().is_err());
+
+        // Snapshot remains unchanged until MprisService::update() applies App state.
+        assert_eq!(player.loop_status(), "None");
+        assert!(!player.shuffle());
+        assert_eq!(player.volume(), 0.5);
+        assert_eq!(player.position(), 10_000_000);
+    }
+
+    #[test]
+    fn set_position_ignores_when_stopped() {
+        let track = Track {
+            id: "abc".to_string(),
+            title: "Song".to_string(),
+            artist: "Artist".to_string(),
+            url: "https://www.youtube.com/watch?v=abc".to_string(),
+            duration: Some(120),
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let snapshot = Arc::new(Mutex::new(MprisSnapshot {
+            status: "Stopped".to_string(),
+            track: Some(track.clone()),
+            ..MprisSnapshot::default()
+        }));
+        let player = MprisPlayer { tx, snapshot };
+        let matching = OwnedObjectPath::try_from(track_object_path_str(&track)).unwrap();
+        player.set_position(matching, 42_500_000);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn seek_offset_rounds_sub_second_without_dropping_to_zero() {
+        assert_eq!(seek_offset_secs(0), 0);
+        assert_eq!(seek_offset_secs(100_000), 1);
+        assert_eq!(seek_offset_secs(-100_000), -1);
+        assert_eq!(seek_offset_secs(500_000), 1);
+        assert_eq!(seek_offset_secs(-500_000), -1);
+        assert_eq!(seek_offset_secs(5_200_000), 5);
+        assert_eq!(seek_offset_secs(-5_800_000), -6);
+    }
+
+    #[test]
+    fn seeked_threshold_and_volume_clamping_and_nan() {
+        let track = Track {
+            id: "t1".to_string(),
+            title: "Track 1".to_string(),
+            artist: "Artist".to_string(),
+            url: "https://www.youtube.com/watch?v=t1".to_string(),
+            duration: Some(180),
+        };
+        let track2 = Track {
+            id: "t2".to_string(),
+            title: "Track 2".to_string(),
+            artist: "Artist".to_string(),
+            url: "https://www.youtube.com/watch?v=t2".to_string(),
+            duration: Some(180),
+        };
+
+        let mut snap = MprisSnapshot {
+            status: "Playing".to_string(),
+            position_us: 10_000_000,
+            track: Some(track.clone()),
+            duration_s: 180.0,
+            loop_status: "None".to_string(),
+            shuffle: false,
+            volume: 0.5,
+        };
+
+        // At threshold (2.0s) -> no Seeked.
+        let c = apply_snapshot_update(&mut snap, Some(&track), false, false, 12.0, 180.0, "None", false, 0.5);
+        assert!(!c.seeked);
+
+        // Above threshold (2.5s jump) -> Seeked.
+        let c = apply_snapshot_update(&mut snap, Some(&track), false, false, 14.5, 180.0, "None", false, 0.5);
+        assert!(c.seeked);
+        assert_eq!(c.next_pos, 14_500_000);
+
+        // Duration jump > 0.5s -> track_changed suppresses Seeked.
+        let c = apply_snapshot_update(&mut snap, Some(&track), false, false, 30.0, 182.0, "None", false, 0.5);
+        assert!(c.track_changed);
+        assert!(!c.seeked);
+
+        // Track change -> no Seeked.
+        let c = apply_snapshot_update(&mut snap, Some(&track2), false, false, 0.0, 180.0, "None", false, 0.5);
+        assert!(c.track_changed);
+        assert!(!c.seeked);
+
+        // Volume clamping and NaN/Inf defaulting to 1.0.
+        let c = apply_snapshot_update(&mut snap, Some(&track2), false, false, 0.0, 180.0, "None", false, -0.5);
+        assert!(c.volume_changed);
+        assert_eq!(snap.volume, 0.0);
+
+        let c = apply_snapshot_update(&mut snap, Some(&track2), false, false, 0.0, 180.0, "None", false, 2.5);
+        assert!(c.volume_changed);
+        assert_eq!(snap.volume, 1.0);
+
+        let c = apply_snapshot_update(&mut snap, Some(&track2), false, false, 0.0, 180.0, "None", false, 0.4);
+        assert!(c.volume_changed);
+        assert_eq!(snap.volume, 0.4);
+
+        let c = apply_snapshot_update(&mut snap, Some(&track2), false, false, 0.0, 180.0, "None", false, f64::NAN);
+        assert!(c.volume_changed);
+        assert_eq!(snap.volume, 1.0);
     }
 
     #[test]

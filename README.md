@@ -134,7 +134,7 @@ zither --search <q>    # Launch directly into a YouTube Music search
 No account info, tokens, API keys, or secrets are ever entered into Zither.
 
 - **Discord Rich Presence** — Built in natively via local Unix socket IPC (`discord-ipc-0..9` under `$XDG_RUNTIME_DIR`, covering both native and Flatpak Vesktop/Discord paths). Displays **"Listening to Zither"** (`type: 2`, `status_display_type: 2`) with track title, artist, cover art fetched by Discord from `https://i.ytimg.com/vi/<id>/hqdefault.jpg`, and live progress timestamps whenever Zither and Discord/Vesktop run in the same local session. Clears automatically on pause, idle, or exit. Set `ZITHER_DISCORD_CLIENT_ID=off` to disable (or pass a custom numeric application ID via `ZITHER_DISCORD_CLIENT_ID` / `$XDG_CONFIG_HOME/zither/discord.json`).
-- **Last.fm Scrobbling** — Zither exposes standard MPRIS2 metadata (`org.mpris.MediaPlayer2.zither`) over D-Bus, allowing any MPRIS2-compatible tool such as **Pano Scrobbler** to scrobble directly to Last.fm or ListenBrainz.
+- **Last.fm Scrobbling** — Zither exposes standard MPRIS2 metadata (`org.mpris.MediaPlayer2.zither`) over D-Bus, allowing any MPRIS2-compatible tool such as **mpris-scrobbler** to scrobble directly to Last.fm or ListenBrainz.
 
 ## Keybinds
 

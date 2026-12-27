@@ -69,16 +69,7 @@ pub fn default_data_dir() -> PathBuf {
         .join("zither")
 }
 
-#[cfg(unix)]
-fn set_private_perms(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-}
-
-#[cfg(not(unix))]
-fn set_private_perms(_path: &Path) {}
-
-fn write_json_atomic<T: Serialize>(path: &Path, value: &T, private: bool) -> std::io::Result<()> {
+fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -95,13 +86,7 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T, private: bool) -> std
         file.write_all(body.as_bytes())?;
         file.sync_all()?;
         drop(file);
-        if private {
-            set_private_perms(&tmp);
-        }
         fs::rename(&tmp, path)?;
-        if private {
-            set_private_perms(path);
-        }
         Ok(())
     })();
     if write_res.is_err() {
@@ -219,12 +204,6 @@ fn load_playlists_tolerant(path: &Path) -> Vec<Playlist> {
         if name.is_empty() {
             continue;
         }
-        let remote_id = obj
-            .get("remote_id")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
         let tracks = obj
             .get("tracks")
             .and_then(|v| v.as_array())
@@ -232,7 +211,6 @@ fn load_playlists_tolerant(path: &Path) -> Vec<Playlist> {
             .unwrap_or_default();
         out.push(Playlist {
             name: name.to_string(),
-            remote_id,
             tracks,
         });
     }
@@ -312,7 +290,7 @@ impl LibraryStore {
 
     pub fn save_settings(&self, settings: &AppSettings) {
         let path = self.data_dir.join("settings.json");
-        let _ = write_json_atomic(&path, settings, false);
+        let _ = write_json_atomic(&path, settings);
     }
 
     pub fn load_session(&self) -> SessionState {
@@ -326,7 +304,7 @@ impl LibraryStore {
     pub fn save_session(&self, session: &SessionState) {
         let path = self.data_dir.join("session.json");
         let capped = cap_session_state(session, MAX_SESSION_QUEUE);
-        let _ = write_json_atomic(&path, &capped, false);
+        let _ = write_json_atomic(&path, &capped);
     }
 
     pub fn history(&self) -> Vec<Track> {
@@ -377,7 +355,7 @@ impl LibraryStore {
             g.history.retain(|t| t.id != track.id);
             g.history.insert(0, track);
             g.history.truncate(max_items);
-            let _ = write_json_atomic(&self.data_dir.join("history.json"), &g.history, false);
+            let _ = write_json_atomic(&self.data_dir.join("history.json"), &g.history);
         }
     }
 
@@ -390,7 +368,7 @@ impl LibraryStore {
                 g.saved.insert(0, track);
                 true
             };
-            let _ = write_json_atomic(&self.data_dir.join("saved.json"), &g.saved, false);
+            let _ = write_json_atomic(&self.data_dir.join("saved.json"), &g.saved);
             return now_saved;
         }
         false
@@ -409,7 +387,6 @@ impl LibraryStore {
             let _ = write_json_atomic(
                 &self.data_dir.join("search_history.json"),
                 &g.search_history,
-                false,
             );
         }
     }
@@ -445,7 +422,6 @@ impl LibraryStore {
                 let _ = write_json_atomic(
                     &self.data_dir.join("search_history.json"),
                     &g.search_history,
-                    false,
                 );
                 return true;
             }
@@ -479,17 +455,16 @@ impl LibraryStore {
             }
             let cloned = existing.clone();
             if !added.is_empty() {
-                let _ = write_json_atomic(&self.data_dir.join("playlists.json"), &g.playlists, false);
+                let _ = write_json_atomic(&self.data_dir.join("playlists.json"), &g.playlists);
             }
             return Ok((cloned, false, added));
         }
         let pl = Playlist {
             name: clean.to_string(),
-            remote_id: None,
             tracks,
         };
         g.playlists.push(pl.clone());
-        let _ = write_json_atomic(&self.data_dir.join("playlists.json"), &g.playlists, false);
+        let _ = write_json_atomic(&self.data_dir.join("playlists.json"), &g.playlists);
         Ok((pl, true, Vec::new()))
     }
 
@@ -509,85 +484,67 @@ impl LibraryStore {
         } else {
             let created = Playlist {
                 name: clean.to_string(),
-                remote_id: None,
                 tracks,
             };
             g.playlists.push(created.clone());
             created
         };
-        let _ = write_json_atomic(&self.data_dir.join("playlists.json"), &g.playlists, false);
+        let _ = write_json_atomic(&self.data_dir.join("playlists.json"), &g.playlists);
         Ok(pl)
     }
 
-    pub fn set_playlist_remote_id(&self, name: &str, remote_id: &str) {
+    /// Returns `true` if a playlist was removed, or `false` if not found.
+    pub fn delete_playlist(&self, name: &str) -> bool {
         let key = name.trim().to_lowercase();
-        if let Ok(mut g) = self.inner.write() {
-            if let Some(pl) = g.playlists.iter_mut().find(|p| p.name.to_lowercase() == key) {
-                pl.remote_id = Some(remote_id.to_string());
-                let _ = write_json_atomic(&self.data_dir.join("playlists.json"), &g.playlists, false);
-            }
-        }
+        let Ok(mut g) = self.inner.write() else {
+            return false;
+        };
+        let Some(pos) = g.playlists.iter().position(|p| p.name.to_lowercase() == key) else {
+            return false;
+        };
+        g.playlists.remove(pos);
+        let _ = write_json_atomic(&self.data_dir.join("playlists.json"), &g.playlists);
+        true
     }
 
-    /// Returns `Some(remote_id)` if a playlist was removed, or `None` if not found.
-    pub fn delete_playlist(&self, name: &str) -> Option<Option<String>> {
-        let key = name.trim().to_lowercase();
-        let mut g = self.inner.write().ok()?;
-        let pos = g.playlists.iter().position(|p| p.name.to_lowercase() == key)?;
-        let removed = g.playlists.remove(pos);
-        let _ = write_json_atomic(&self.data_dir.join("playlists.json"), &g.playlists, false);
-        Some(removed.remote_id)
-    }
-
-    /// Returns `(added, remote_id_if_linked, newly_created_remote_needed)`
-    pub fn add_to_playlist(
-        &self,
-        playlist_name: &str,
-        track: Track,
-    ) -> (bool, Option<String>) {
+    /// Returns `true` if the track was added, `false` if already present or lock failed.
+    pub fn add_to_playlist(&self, playlist_name: &str, track: Track) -> bool {
         let key = playlist_name.trim().to_lowercase();
         let Ok(mut g) = self.inner.write() else {
-            return (false, None);
+            return false;
         };
         if let Some(pl) = g.playlists.iter_mut().find(|p| p.name.to_lowercase() == key) {
             if pl.tracks.iter().any(|t| t.id == track.id) {
-                return (false, pl.remote_id.clone());
+                return false;
             }
-            let rid = pl.remote_id.clone();
             pl.tracks.push(track);
-            let _ = write_json_atomic(&self.data_dir.join("playlists.json"), &g.playlists, false);
-            return (true, rid);
+            let _ = write_json_atomic(&self.data_dir.join("playlists.json"), &g.playlists);
+            return true;
         }
         let pl = Playlist {
             name: playlist_name.trim().to_string(),
-            remote_id: None,
             tracks: vec![track],
         };
         g.playlists.push(pl);
-        let _ = write_json_atomic(&self.data_dir.join("playlists.json"), &g.playlists, false);
-        (true, None)
+        let _ = write_json_atomic(&self.data_dir.join("playlists.json"), &g.playlists);
+        true
     }
 
-    pub fn remove_from_playlist(
-        &self,
-        playlist_name: &str,
-        track_id: &str,
-    ) -> (bool, Option<String>) {
+    pub fn remove_from_playlist(&self, playlist_name: &str, track_id: &str) -> bool {
         let key = playlist_name.trim().to_lowercase();
         let Ok(mut g) = self.inner.write() else {
-            return (false, None);
+            return false;
         };
         let Some(pl) = g.playlists.iter_mut().find(|p| p.name.to_lowercase() == key) else {
-            return (false, None);
+            return false;
         };
         let before = pl.tracks.len();
         pl.tracks.retain(|t| t.id != track_id);
         if pl.tracks.len() == before {
-            return (false, None);
+            return false;
         }
-        let rid = pl.remote_id.clone();
-        let _ = write_json_atomic(&self.data_dir.join("playlists.json"), &g.playlists, false);
-        (true, rid)
+        let _ = write_json_atomic(&self.data_dir.join("playlists.json"), &g.playlists);
+        true
     }
 
     pub fn rename_playlist(&self, old_name: &str, new_name: &str) -> Result<Playlist, String> {
@@ -613,7 +570,7 @@ impl LibraryStore {
         }
         g.playlists[idx].name = clean_new.to_string();
         let updated = g.playlists[idx].clone();
-        let _ = write_json_atomic(&self.data_dir.join("playlists.json"), &g.playlists, false);
+        let _ = write_json_atomic(&self.data_dir.join("playlists.json"), &g.playlists);
         Ok(updated)
     }
 
@@ -641,7 +598,7 @@ impl LibraryStore {
             let track = pl.tracks.remove(from_idx);
             pl.tracks.insert(to_idx, track);
             let updated = pl.tracks.clone();
-            let _ = write_json_atomic(&self.data_dir.join("playlists.json"), &g.playlists, false);
+            let _ = write_json_atomic(&self.data_dir.join("playlists.json"), &g.playlists);
             return Ok(updated);
         }
         Ok(pl.tracks.clone())
@@ -758,8 +715,8 @@ mod tests {
     fn write_json_atomic_leaves_no_temp_files() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("settings.json");
-        write_json_atomic(&target, &AppSettings::default(), false).unwrap();
-        write_json_atomic(&target, &AppSettings::default(), false).unwrap();
+        write_json_atomic(&target, &AppSettings::default()).unwrap();
+        write_json_atomic(&target, &AppSettings::default()).unwrap();
         let entries: Vec<String> = fs::read_dir(dir.path())
             .unwrap()
             .filter_map(|e| e.ok())

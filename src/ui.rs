@@ -153,7 +153,6 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     app.filter_bounds = None;
     app.col_header_bounds.clear();
     app.np_title_bounds = None;
-    app.replay_btn_bounds = None;
     app.vol_btn_bounds = None;
     app.viz_btn_bounds = None;
     app.search_tab_bounds.clear();
@@ -199,7 +198,6 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         main_area
     };
 
-    app.list_bounds = Some(center_body);
     match app.view {
         View::Home => render_home(frame, app, center_body),
         View::Tracks => render_tracks(frame, app, center_body),
@@ -402,7 +400,6 @@ fn render_mockup_now_playing(frame: &mut Frame, app: &mut App, area: Rect) {
     app.progress_bounds = None;
     app.play_btn_bounds = None;
     app.prev_btn_bounds = None;
-    app.replay_btn_bounds = None;
     app.next_btn_bounds = None;
     app.repeat_btn_bounds = None;
     app.shuffle_btn_bounds = None;
@@ -664,11 +661,39 @@ fn render_search_box(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
+struct TrackTableBounds {
+    filter_bounds: Option<Rect>,
+    col_header_bounds: Vec<(Rect, SortColumn)>,
+    table_rows_bounds: Option<Rect>,
+    visible_row_indices: Vec<usize>,
+    table_scroll: usize,
+}
+
+impl TrackTableBounds {
+    fn new() -> Self {
+        Self {
+            filter_bounds: None,
+            col_header_bounds: Vec::new(),
+            table_rows_bounds: None,
+            visible_row_indices: Vec::new(),
+            table_scroll: 0,
+        }
+    }
+
+    fn apply_to(self, app: &mut App) {
+        app.filter_bounds = self.filter_bounds;
+        app.col_header_bounds = self.col_header_bounds;
+        app.table_rows_bounds = self.table_rows_bounds;
+        app.visible_row_indices = self.visible_row_indices;
+        app.table_scroll = self.table_scroll;
+    }
+}
+
 /// Shared clean single-panel mockup table renderer used by Home, Tracks, Queue, and Playlist tracks.
 #[allow(clippy::too_many_arguments)]
 fn render_track_table_panel(
     frame: &mut Frame,
-    app: &mut App,
+    app: &App,
     area: Rect,
     title: &str,
     stats_override: Option<String>,
@@ -682,13 +707,14 @@ fn render_track_table_panel(
     empty_hint: &str,
     footer_hint: Option<&str>,
     panel_active: bool,
-) {
+) -> TrackTableBounds {
+    let mut bounds = TrackTableBounds::new();
     let block = box_block(String::new(), panel_active);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
     if inner.height < 2 || inner.width < 12 {
-        return;
+        return bounds;
     }
 
     let pad_x: u16 = if inner.width >= 32 { 2 } else { 1 };
@@ -747,7 +773,7 @@ fn render_track_table_panel(
         let prefix = "filter [ ";
         let suffix = " ]";
         let full_w = prefix.chars().count() + clipped_filter.chars().count() + suffix.chars().count();
-        app.filter_bounds = Some(Rect::new(
+        bounds.filter_bounds = Some(Rect::new(
             inner.x + pad_x,
             y,
             (full_w as u16).min(cw as u16),
@@ -823,11 +849,12 @@ fn render_track_table_panel(
         };
 
         if x_idx < ir {
-            app.col_header_bounds
+            bounds
+                .col_header_bounds
                 .push((Rect::new(x_idx, y, (idx_w as u16).min(ir - x_idx), 1), SortColumn::Index));
         }
         if x_title < ir {
-            app.col_header_bounds.push((
+            bounds.col_header_bounds.push((
                 Rect::new(
                     x_title,
                     y,
@@ -838,7 +865,7 @@ fn render_track_table_panel(
             ));
         }
         if show_artist && x_artist < ir {
-            app.col_header_bounds.push((
+            bounds.col_header_bounds.push((
                 Rect::new(
                     x_artist,
                     y,
@@ -849,7 +876,8 @@ fn render_track_table_panel(
             ));
         }
         if x_time < ir {
-            app.col_header_bounds
+            bounds
+                .col_header_bounds
                 .push((Rect::new(x_time, y, (time_w as u16).min(ir - x_time), 1), SortColumn::Time));
         }
 
@@ -904,18 +932,14 @@ fn render_track_table_panel(
     };
     let list_h = max_y.saturating_sub(y + reserve_footer) as usize;
     if list_h == 0 {
-        return;
+        return bounds;
     }
 
-    if panel_active {
-        app.table_rows_bounds = Some(Rect::new(inner.x, y, inner.width, list_h as u16));
-        app.visible_row_indices = rows.iter().map(|(k, _)| *k).collect();
-    }
+    bounds.table_rows_bounds = Some(Rect::new(inner.x, y, inner.width, list_h as u16));
+    bounds.visible_row_indices = rows.iter().map(|(k, _)| *k).collect();
 
     if rows.is_empty() {
-        if panel_active {
-            app.table_scroll = 0;
-        }
+        bounds.table_scroll = 0;
         let pad_top = list_h.saturating_sub(2) / 2;
         let mut lines = vec![Line::raw(""); pad_top];
         lines.push(Line::from(vec![
@@ -944,9 +968,7 @@ fn render_track_table_panel(
         } else {
             0
         };
-        if panel_active {
-            app.table_scroll = scroll;
-        }
+        bounds.table_scroll = scroll;
 
         let mut lines = Vec::with_capacity(list_h);
         for (disp_i, (row_key, t)) in rows.iter().enumerate().skip(scroll).take(list_h) {
@@ -1022,6 +1044,7 @@ fn render_track_table_panel(
             );
         }
     }
+    bounds
 }
 
 fn render_home(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -1354,7 +1377,12 @@ fn render_tracks(frame: &mut Frame, app: &mut App, area: Rect) {
     };
     let tab_line = tab_labels.as_ref().map(|labels| {
         let mut x = area.x.saturating_add(3); // border(1) + pad("  ")(2)
-        let tab_y = area.y.saturating_add(3); // border(1) + header(1) + filter(1)
+        // Songs renders header + filter before tabs; Artists/Albums omit the filter row.
+        let tab_y = if app.search_tab == SearchTab::Songs {
+            area.y.saturating_add(3)
+        } else {
+            area.y.saturating_add(2)
+        };
         let mut spans = vec![Span::raw("  ")];
         for (i, (tab, raw_lbl)) in labels.iter().enumerate() {
             if i > 0 {
@@ -1388,21 +1416,21 @@ fn render_tracks(frame: &mut Frame, app: &mut App, area: Rect) {
 
     match app.search_tab {
         SearchTab::Songs => {
+            if !app.tracks.is_empty() {
+                app.selected = app.selected.min(app.tracks.len() - 1);
+            } else {
+                app.selected = 0;
+                app.scroll = 0;
+            }
+
             let filter_lc = app.list_filter.trim().to_lowercase();
-            let tracks_snapshot: Vec<Track> = app.tracks.clone();
-            let mut indexed: Vec<(usize, &Track)> = tracks_snapshot
+            let mut indexed: Vec<(usize, &Track)> = app
+                .tracks
                 .iter()
                 .enumerate()
                 .filter(|(_, t)| matches_filter(t, &filter_lc))
                 .collect();
             sort_tracks(&mut indexed, app.sort_col, app.sort_order);
-
-            if !tracks_snapshot.is_empty() {
-                app.selected = app.selected.min(tracks_snapshot.len() - 1);
-            } else {
-                app.selected = 0;
-                app.scroll = 0;
-            }
 
             let empty_title = if app.searching {
                 "searching..."
@@ -1416,8 +1444,8 @@ fn render_tracks(frame: &mut Frame, app: &mut App, area: Rect) {
             } else {
                 "press ctrl+f to search youtube music"
             };
-            let cur_id = app.current_track.as_ref().map(|t| t.id.clone());
-            render_track_table_panel(
+            let cur_id = app.current_track.as_ref().map(|t| t.id.as_str());
+            let bounds = render_track_table_panel(
                 frame,
                 app,
                 area,
@@ -1426,7 +1454,7 @@ fn render_tracks(frame: &mut Frame, app: &mut App, area: Rect) {
                 tab_line,
                 &indexed,
                 Some(app.selected),
-                cur_id.as_deref(),
+                cur_id,
                 None,
                 None,
                 empty_title,
@@ -1434,6 +1462,7 @@ fn render_tracks(frame: &mut Frame, app: &mut App, area: Rect) {
                 None,
                 true,
             );
+            bounds.apply_to(app);
         }
         SearchTab::Artists | SearchTab::Albums => {
             let block = box_block(String::new(), true);
@@ -1476,24 +1505,6 @@ fn render_tracks(frame: &mut Frame, app: &mut App, area: Rect) {
             y += 1;
 
             if let Some(sub) = tab_line {
-                let tab_y = y;
-                app.search_tab_bounds.clear();
-                let mut x = inner.x.saturating_add(2);
-                if let Some(labels) = &tab_labels {
-                    for (i, (tab, raw_lbl)) in labels.iter().enumerate() {
-                        if i > 0 {
-                            x = x.saturating_add(display_width("  ·  ") as u16);
-                        }
-                        let text = if app.search_tab == *tab {
-                            format!("[{raw_lbl}]")
-                        } else {
-                            raw_lbl.clone()
-                        };
-                        let w = display_width(&text) as u16;
-                        app.search_tab_bounds.push((Rect::new(x, tab_y, w, 1), *tab));
-                        x = x.saturating_add(w);
-                    }
-                }
                 frame.render_widget(
                     Paragraph::new(sub).style(Style::default().bg(COL_PANEL)),
                     Rect::new(inner.x, y, inner.width, 1),
@@ -1581,21 +1592,20 @@ fn render_tracks(frame: &mut Frame, app: &mut App, area: Rect) {
 }
 
 fn render_queue(frame: &mut Frame, app: &mut App, area: Rect) {
+    if !app.queue.is_empty() {
+        app.queue_idx = app.queue_idx.min(app.queue.len() - 1);
+    } else {
+        app.queue_idx = 0;
+    }
+
     let filter_lc = app.list_filter.trim().to_lowercase();
-    let queue_snapshot: Vec<Track> = app.queue.clone();
-    let mut rows: Vec<(usize, &Track)> = queue_snapshot
+    let mut rows: Vec<(usize, &Track)> = app
+        .queue
         .iter()
         .enumerate()
         .filter(|(_, t)| matches_filter(t, &filter_lc))
         .collect();
     sort_tracks(&mut rows, app.sort_col, app.sort_order);
-
-    if !queue_snapshot.is_empty() {
-        app.queue_idx = app.queue_idx.min(queue_snapshot.len() - 1);
-    } else {
-        app.queue_idx = 0;
-        app.queue_scroll = 0;
-    }
 
     let total_secs = track_total_seconds(rows.iter().map(|(_, t)| *t));
     let stats = format!(
@@ -1605,7 +1615,7 @@ fn render_queue(frame: &mut Frame, app: &mut App, area: Rect) {
         format_total_duration(total_secs)
     );
     let cur_key = app.current_index;
-    render_track_table_panel(
+    let bounds = render_track_table_panel(
         frame,
         app,
         area,
@@ -1630,6 +1640,7 @@ fn render_queue(frame: &mut Frame, app: &mut App, area: Rect) {
         Some("K/J reorder · d remove · C clear upcoming · Enter play · S save"),
         true,
     );
+    bounds.apply_to(app);
 }
 
 fn render_lyrics(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -1764,7 +1775,6 @@ fn render_lyrics(frame: &mut Frame, app: &mut App, area: Rect) {
 fn render_playlists(frame: &mut Frame, app: &mut App, area: Rect) {
     let current_pl = app.current_playlist();
     app.playlist_list_bounds = None;
-    app.playlist_tracks_bounds = None;
     if area.width >= 70 {
         let left_w = ((area.width as usize * 34) / 100).clamp(24, 34) as u16;
         let cols = Layout::default()
@@ -1772,7 +1782,6 @@ fn render_playlists(frame: &mut Frame, app: &mut App, area: Rect) {
             .constraints([Constraint::Length(left_w), Constraint::Min(10)])
             .split(area);
         app.playlist_list_bounds = Some(cols[0]);
-        app.playlist_tracks_bounds = Some(cols[1]);
         render_playlists_list_pane(
             frame,
             app,
@@ -1787,7 +1796,6 @@ fn render_playlists(frame: &mut Frame, app: &mut App, area: Rect) {
             app.playlist_focus == PlaylistFocus::Tracks,
         );
     } else if app.playlist_focus == PlaylistFocus::Tracks && current_pl.is_some() {
-        app.playlist_tracks_bounds = Some(area);
         render_playlist_tracks_pane(frame, app, area, current_pl.as_ref(), true);
     } else {
         app.playlist_list_bounds = Some(area);
@@ -1926,7 +1934,7 @@ fn render_playlist_tracks_pane(
 ) {
     let Some(pl) = pl else {
         let empty: Vec<(usize, &Track)> = Vec::new();
-        render_track_table_panel(
+        let bounds = render_track_table_panel(
             frame,
             app,
             area,
@@ -1943,26 +1951,27 @@ fn render_playlist_tracks_pane(
             None,
             active,
         );
+        bounds.apply_to(app);
         return;
     };
 
+    if !pl.tracks.is_empty() {
+        app.playlist_track_idx = app.playlist_track_idx.min(pl.tracks.len() - 1);
+    } else {
+        app.playlist_track_idx = 0;
+    }
+
     let filter_lc = app.list_filter.trim().to_lowercase();
-    let tracks_snapshot: Vec<Track> = pl.tracks.clone();
-    let mut rows: Vec<(usize, &Track)> = tracks_snapshot
+    let mut rows: Vec<(usize, &Track)> = pl
+        .tracks
         .iter()
         .enumerate()
         .filter(|(_, t)| matches_filter(t, &filter_lc))
         .collect();
     sort_tracks(&mut rows, app.sort_col, app.sort_order);
 
-    if !tracks_snapshot.is_empty() {
-        app.playlist_track_idx = app.playlist_track_idx.min(tracks_snapshot.len() - 1);
-    } else {
-        app.playlist_track_idx = 0;
-    }
-
-    let cur_id = app.current_track.as_ref().map(|t| t.id.clone());
-    render_track_table_panel(
+    let cur_id = app.current_track.as_ref().map(|t| t.id.as_str());
+    let bounds = render_track_table_panel(
         frame,
         app,
         area,
@@ -1975,7 +1984,7 @@ fn render_playlist_tracks_pane(
         } else {
             None
         },
-        cur_id.as_deref(),
+        cur_id,
         None,
         None,
         if filter_lc.is_empty() {
@@ -1991,6 +2000,7 @@ fn render_playlist_tracks_pane(
         Some("e/r rename (list) · K/J reorder (tracks) · d remove · c create"),
         active,
     );
+    bounds.apply_to(app);
 }
 
 fn centered_rect(mw: u16, mh: u16, area: Rect) -> Rect {

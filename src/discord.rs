@@ -1,4 +1,4 @@
-use crate::model::Track;
+use crate::model::{finite_non_negative, Track};
 use serde_json::{json, Value};
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -17,6 +17,7 @@ pub const DEFAULT_CLIENT_ID: &str = "1586441507618168999";
 const RECONNECT_INTERVAL: Duration = Duration::from_secs(10);
 const SEEK_THRESHOLD_SECS: f64 = 2.0;
 const IO_TIMEOUT: Duration = Duration::from_millis(250);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_FRAME_LEN: usize = 64 * 1024;
 const MAX_TEXT_LEN: usize = 128;
 
@@ -179,14 +180,6 @@ pub fn build_handshake_payload(client_id: &str) -> Value {
     })
 }
 
-fn finite_non_negative(v: f64) -> f64 {
-    if v.is_finite() {
-        v.max(0.0)
-    } else {
-        0.0
-    }
-}
-
 pub struct ActivityPayloadArgs<'a> {
     pub track: Option<&'a Track>,
     pub paused: bool,
@@ -314,6 +307,7 @@ fn verify_rpc_reply(reply: &Value, expected_nonce: &str) -> Option<bool> {
 
 struct DiscordRpcInner {
     client_id: String,
+    socket_paths_override: Option<Vec<PathBuf>>,
     stream: Option<UnixStream>,
     last_connect_attempt: Option<Instant>,
     last_sent: Option<SentState>,
@@ -321,9 +315,10 @@ struct DiscordRpcInner {
 }
 
 impl DiscordRpcInner {
-    fn new(client_id: String) -> Self {
+    fn new(client_id: String, socket_paths_override: Option<Vec<PathBuf>>) -> Self {
         Self {
             client_id,
+            socket_paths_override,
             stream: None,
             last_connect_attempt: None,
             last_sent: None,
@@ -342,8 +337,12 @@ impl DiscordRpcInner {
         }
         self.last_connect_attempt = Some(Instant::now());
 
+        let paths = match &self.socket_paths_override {
+            Some(p) => p.clone(),
+            None => find_socket_paths(),
+        };
         let handshake = build_handshake_payload(&self.client_id);
-        for path in find_socket_paths() {
+        for path in paths {
             if !path.exists() {
                 continue;
             }
@@ -391,6 +390,8 @@ impl DiscordRpcInner {
                 }
             }
         }
+        self.stream = None;
+        self.last_sent = None;
         false
     }
 
@@ -446,6 +447,7 @@ impl DiscordRpcInner {
     }
 
     fn clear(&mut self) {
+        self.last_connect_attempt = None;
         if self.stream.is_none() {
             return;
         }
@@ -481,13 +483,27 @@ struct WorkerMailbox {
     pending: Option<PresenceSnapshot>,
     clear_requested: bool,
     shutdown: bool,
+    finished: bool,
+}
+
+struct WorkerFinishGuard(Arc<(Mutex<WorkerMailbox>, Condvar)>);
+
+impl Drop for WorkerFinishGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        if let Ok(mut guard) = lock.lock() {
+            guard.finished = true;
+            cvar.notify_all();
+        }
+    }
 }
 
 /// Native, zero-dependency, local-session-only Discord Rich Presence client
 /// using activity type 2 ("Listening to Zither").
 ///
-/// All IPC I/O runs on a background thread; `update()`, `clear()`, and `Drop`
-/// are strictly non-blocking.
+/// All IPC I/O runs on a background thread; `update()` and `clear()` are
+/// non-blocking, and `Drop` waits up to `SHUTDOWN_TIMEOUT` for the worker
+/// to flush `SET_ACTIVITY: null` before joining.
 pub struct DiscordRpc {
     mailbox: Option<Arc<(Mutex<WorkerMailbox>, Condvar)>>,
     _worker: Option<JoinHandle<()>>,
@@ -505,6 +521,13 @@ impl DiscordRpc {
     }
 
     pub fn with_client_id(client_id: Option<String>) -> Self {
+        Self::with_client_id_and_paths(client_id, None)
+    }
+
+    fn with_client_id_and_paths(
+        client_id: Option<String>,
+        socket_paths_override: Option<Vec<PathBuf>>,
+    ) -> Self {
         let Some(client_id) = client_id else {
             return Self {
                 mailbox: None,
@@ -517,7 +540,8 @@ impl DiscordRpc {
         let worker = std::thread::Builder::new()
             .name("zither-discord-rpc".to_string())
             .spawn(move || {
-                let mut inner = DiscordRpcInner::new(client_id);
+                let _finish_guard = WorkerFinishGuard(worker_mailbox.clone());
+                let mut inner = DiscordRpcInner::new(client_id, socket_paths_override);
                 let (lock, cvar) = &*worker_mailbox;
                 loop {
                     let (shutdown, clear_req, snap) = {
@@ -603,10 +627,22 @@ impl Drop for DiscordRpc {
             return;
         };
         let (lock, cvar) = &**mailbox;
-        if let Ok(mut guard) = lock.lock() {
+        let finished = if let Ok(mut guard) = lock.lock() {
             guard.pending = None;
+            guard.clear_requested = false;
             guard.shutdown = true;
-            cvar.notify_one();
+            cvar.notify_all();
+            match cvar.wait_timeout_while(guard, SHUTDOWN_TIMEOUT, |g| !g.finished) {
+                Ok((g, _)) => g.finished,
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
+        if finished {
+            if let Some(worker) = self._worker.take() {
+                let _ = worker.join();
+            }
         }
     }
 }
@@ -760,5 +796,148 @@ mod tests {
             213.0,
             1001
         ));
+    }
+
+    #[test]
+    fn decode_frame_rejects_oversized_payload() {
+        let mut header = [0u8; 8];
+        header[..4].copy_from_slice(&OP_FRAME.to_le_bytes());
+        header[4..8].copy_from_slice(&((MAX_FRAME_LEN + 1) as u32).to_le_bytes());
+        let err = decode_frame(&header).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn send_payload_clears_stream_on_nonce_mismatch_exhaustion() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let _ = client.set_read_timeout(Some(IO_TIMEOUT));
+        let _ = client.set_write_timeout(Some(IO_TIMEOUT));
+        let _ = server.set_read_timeout(Some(IO_TIMEOUT));
+        let _ = server.set_write_timeout(Some(IO_TIMEOUT));
+
+        let server_thread = std::thread::spawn(move || {
+            let _ = read_frame(&mut server);
+            for i in 0..8 {
+                let reply = json!({
+                    "cmd": "SET_ACTIVITY",
+                    "nonce": format!("wrong-{i}"),
+                });
+                let _ = write_frame(&mut server, OP_FRAME, &reply);
+            }
+        });
+
+        let mut inner = DiscordRpcInner::new(DEFAULT_CLIENT_ID.to_string(), None);
+        inner.stream = Some(client);
+        inner.last_sent = Some(SentState::Cleared);
+        let payload = build_activity_payload(&ActivityPayloadArgs {
+            track: None,
+            paused: true,
+            idle: true,
+            position_s: 0.0,
+            duration_s: 0.0,
+            now_unix_s: 1000,
+            pid: 42,
+            nonce: 1,
+        });
+        assert!(!inner.send_payload(&payload, "1"));
+        assert!(inner.stream.is_none());
+        assert!(inner.last_sent.is_none());
+        let _ = server_thread.join();
+    }
+
+    #[test]
+    fn clear_resets_last_connect_attempt() {
+        let mut inner = DiscordRpcInner::new(DEFAULT_CLIENT_ID.to_string(), None);
+        inner.last_connect_attempt = Some(Instant::now());
+        inner.clear();
+        assert!(inner.last_connect_attempt.is_none());
+    }
+
+    #[test]
+    fn worker_lifecycle_mock_listener_update_clear_and_drop_join() {
+        use std::os::unix::net::UnixListener;
+
+        let unique = format!(
+            "zither-discord-test-{}-{}",
+            std::process::id(),
+            unix_now_s()
+        );
+        let sock_dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&sock_dir).unwrap();
+        let sock_path = sock_dir.join("discord-ipc-0");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        listener.set_nonblocking(false).unwrap();
+
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel::<Value>();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                let Ok((op, _hs)) = read_frame(&mut stream) else {
+                    continue;
+                };
+                assert_eq!(op, OP_HANDSHAKE);
+                let _ = write_frame(&mut stream, OP_FRAME, &json!({"evt": "READY"}));
+                while let Ok((op, payload)) = read_frame(&mut stream) {
+                    assert_eq!(op, OP_FRAME);
+                    let nonce = payload
+                        .get("nonce")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let _ = seen_tx.send(payload);
+                    let _ = write_frame(
+                        &mut stream,
+                        OP_FRAME,
+                        &json!({"cmd": "SET_ACTIVITY", "nonce": nonce}),
+                    );
+                }
+            }
+        });
+
+        let track = sample_track();
+        let mut rpc = DiscordRpc::with_client_id_and_paths(
+            Some(DEFAULT_CLIENT_ID.to_string()),
+            Some(vec![sock_path.clone()]),
+        );
+
+        rpc.update(Some(&track), false, false, 15.0, 213.0);
+        let first = seen_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(first["cmd"], "SET_ACTIVITY");
+        assert_eq!(first["args"]["activity"]["details"], "Never Gonna Give You Up");
+
+        rpc.clear();
+        let cleared = seen_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(cleared["cmd"], "SET_ACTIVITY");
+        assert!(cleared["args"]["activity"].is_null());
+
+        // Reconnect immediately after clear() without waiting 10s RECONNECT_INTERVAL.
+        rpc.update(Some(&track), false, false, 30.0, 213.0);
+        let resumed = seen_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(resumed["cmd"], "SET_ACTIVITY");
+        assert_eq!(
+            resumed["args"]["activity"]["details"],
+            "Never Gonna Give You Up"
+        );
+
+        // Drop must join worker after sending SET_ACTIVITY: null.
+        drop(rpc);
+        let on_drop = seen_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(on_drop["cmd"], "SET_ACTIVITY");
+        assert!(on_drop["args"]["activity"].is_null());
+
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&sock_dir);
+    }
+
+    #[test]
+    fn with_client_id_none_is_noop() {
+        let mut rpc = DiscordRpc::with_client_id(None);
+        let track = sample_track();
+        rpc.update(Some(&track), false, false, 0.0, 213.0);
+        rpc.clear();
     }
 }

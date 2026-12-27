@@ -10,17 +10,6 @@ pub const QUICK_MIXES: &[(&str, &str)] = &[
     ("Electronic & Ambient", "ambient electronic chill"),
 ];
 
-pub fn mix_subtitle(label: &str) -> &str {
-    match label {
-        "Late Night R&B Mix" => "Smooth nocturnal grooves & slow jams",
-        "Lo-Fi Beats to Focus" => "Warm chillhop & instrumental study beats",
-        "Indie & Acoustic Chill" => "Mellow guitars & laid-back vocals",
-        "Hip-Hop & Rap Essentials" => "Classic bars & modern heavy hitters",
-        "Electronic & Ambient" => "Deep synthscapes & downtempo textures",
-        _ => "",
-    }
-}
-
 fn deserialize_optional_duration<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
 where
     D: Deserializer<'de>,
@@ -119,14 +108,6 @@ impl AudioQuality {
             Self::Best => Self::Kbps96,
         }
     }
-
-    pub fn ytdlp_format(self) -> &'static str {
-        match self {
-            Self::Kbps96 => "bestaudio[abr<=96]/bestaudio/best",
-            Self::Kbps160 => "bestaudio[abr<=160]/bestaudio/best",
-            Self::Best => "bestaudio/best",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -164,8 +145,6 @@ pub struct CollectionItem {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Playlist {
     pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remote_id: Option<String>,
     #[serde(default)]
     pub tracks: Vec<Track>,
 }
@@ -179,6 +158,14 @@ pub fn format_seconds(total: u64) -> String {
         format!("{hours}:{mins:02}:{secs:02}")
     } else {
         format!("{mins:02}:{secs:02}")
+    }
+}
+
+pub fn finite_non_negative(v: f64) -> f64 {
+    if v.is_finite() {
+        v.max(0.0)
+    } else {
+        0.0
     }
 }
 
